@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0
 
 - First version as a Python package, based on the prototype.
 - The Open button lists the recently opened databases. How many are remembered
