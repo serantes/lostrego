@@ -2,6 +2,8 @@
 Type=Application
 Version=1.0
 Name=Lostrego
+Name[es]=Lóstrego
+Name[gl]=Lóstrego
 GenericName=LMDB Database Manager
 GenericName[es]=Gestor de bases de datos LMDB
 GenericName[gl]=Xestor de bases de datos LMDB

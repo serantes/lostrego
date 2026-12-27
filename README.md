@@ -1,6 +1,6 @@
-# Lostrego
+# Lóstrego
 
-*Lostrego* is Galician for "lightning", the L in LMDB.
+*Lóstrego* is Galician for "lightning", the L in LMDB.
 
 Graphical manager for LMDB databases, designed for databases that other
 applications are using at the same time. It browses and edits records, runs
