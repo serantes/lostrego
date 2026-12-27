@@ -11,3 +11,4 @@
 - `DELETE FROM table` without `WHERE` empties the table, after confirming.
 - Menus: *File*, *Database*, *Settings* and *Help*.
 - *Help* menu with the manual (F1), the query syntax and *About*.
+- The window title shows the version.

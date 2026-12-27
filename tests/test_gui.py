@@ -10,7 +10,7 @@ from PySide6.QtGui import QKeySequence
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from lostrego import core
+from lostrego import __version__, core
 from lostrego.app import parse_args
 from lostrego.constants import ICON_PATH, MIB
 from lostrego.dialogs import RecordDialog, SettingsDialog, ShortcutsDialog
@@ -123,6 +123,15 @@ with env.begin(write=True) as txn:
     settle(app, window, 0.2)
     assert window.table is None
     assert len(window.messages) == 1
+
+
+def test_title(window):
+    """The title shows the version, with and without an open database."""
+    title = f'Lostrego {__version__}'
+    assert window.windowTitle() == f'db — {title}'
+    window.close_database()
+    settle(QApplication.instance(), window)
+    assert window.windowTitle() == title
 
 
 def test_menus(window):

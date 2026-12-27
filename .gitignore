@@ -4,6 +4,8 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 _*
+!__init__.py
+!__main__.py
 
 # Packaging.
 build/

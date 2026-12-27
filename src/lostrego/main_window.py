@@ -43,7 +43,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import core
+from . import __version__, core
 from . import query as query_language
 from .constants import APP_NAME, MIB, ORGANIZATION
 from .dialogs import (
@@ -64,6 +64,7 @@ from .widgets import (
 )
 from .worker import Job, Worker
 
+WINDOW_TITLE = f'{APP_NAME} {__version__}'
 DEFAULT_HISTORY_SIZE = 15
 SLOW_JOB_SECONDS = 1.0
 
@@ -118,7 +119,7 @@ class MainWindow(QMainWindow):
         self.result = None
         self.manual = None
 
-        self.setWindowTitle(APP_NAME)
+        self.setWindowTitle(WINDOW_TITLE)
         self.resize(1180, 720)
         self.build_actions()
         self.build_ui()
@@ -655,7 +656,7 @@ class MainWindow(QMainWindow):
         recent = [self.db_path] + [path for path in self.recent()
                                    if path != self.db_path]
         self.save_recent(recent)
-        self.setWindowTitle(f'{Path(self.db_path).name} — {APP_NAME}')
+        self.setWindowTitle(f'{Path(self.db_path).name} — {WINDOW_TITLE}')
         self.write_log(f'Opened {self.db_path}')
         self.refresh()
 
@@ -681,7 +682,7 @@ class MainWindow(QMainWindow):
         for label in (self.page_label, self.query_label,
                       self.change_label):
             label.clear()
-        self.setWindowTitle(APP_NAME)
+        self.setWindowTitle(WINDOW_TITLE)
         self.update_state()
 
     # -- Tables ------------------------------------------------------------
