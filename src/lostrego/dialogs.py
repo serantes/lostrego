@@ -1,0 +1,357 @@
+"""Dialogs to create databases, tables and records, and to restore."""
+
+from PySide6.QtGui import QFontDatabase, QKeySequence
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QKeySequenceEdit,
+    QLineEdit,
+    QMessageBox,
+    QPlainTextEdit,
+    QRadioButton,
+    QSpinBox,
+    QVBoxLayout,
+)
+
+from . import core
+from .constants import MIB
+from .widgets import make_button, make_codec_combo
+
+
+class FormDialog(QDialog):
+    """Dialog with a form and OK/Cancel buttons."""
+
+    def __init__(self, title, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setMinimumWidth(520)
+        self.form = QFormLayout()
+        self.form.setFieldGrowthPolicy(
+            QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        self.buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel)
+        self.buttons.accepted.connect(self.validate)
+        self.buttons.rejected.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addLayout(self.form)
+        layout.addWidget(self.buttons)
+
+    def problem(self):
+        """Return a message if the form is not valid."""
+        return None
+
+    def validate(self):
+        """Accept the dialog if it is valid."""
+        message = self.problem()
+        if message:
+            QMessageBox.warning(self, self.windowTitle(), message)
+        else:
+            self.accept()
+
+    def add_path(self, label, browse):
+        """Add a path field with a button to choose it."""
+        edit = QLineEdit()
+        row = QHBoxLayout()
+        row.addWidget(edit)
+        row.addWidget(make_button('Browse…', lambda: browse(edit)))
+        self.form.addRow(label, row)
+        return edit
+
+
+class SettingsDialog(FormDialog):
+    """Application settings."""
+
+    def __init__(self, history_size, parent=None):
+        super().__init__('Settings', parent)
+        self.history_size = QSpinBox()
+        self.history_size.setRange(0, 100)
+        self.history_size.setSpecialValueText('No history')
+        self.history_size.setValue(history_size)
+        self.history_size.setToolTip(
+            'Reducing it forgets the oldest databases')
+        self.form.addRow('Recent databases to remember', self.history_size)
+
+
+class ShortcutsDialog(FormDialog):
+    """Keyboard shortcuts: a main and an alternative one per action."""
+
+    def __init__(self, shortcuts, defaults, parent=None):
+        super().__init__('Keyboard shortcuts', parent)
+        self.defaults = defaults
+        self.labels, self.edits = {}, {}
+        for name, (label, texts) in shortcuts.items():
+            self.labels[name] = label.rstrip('…')
+            self.edits[name] = [QKeySequenceEdit(), QKeySequenceEdit()]
+            row = QHBoxLayout()
+            for edit in self.edits[name]:
+                edit.setMaximumSequenceLength(1)
+                edit.setClearButtonEnabled(True)
+                row.addWidget(edit)
+            self.form.addRow(self.labels[name], row)
+        self.set_values({name: texts
+                         for name, (_, texts) in shortcuts.items()})
+        self.buttons.addButton(
+            QDialogButtonBox.StandardButton.RestoreDefaults
+        ).clicked.connect(lambda: self.set_values(self.defaults))
+
+    def set_values(self, shortcuts):
+        """Show the given shortcuts."""
+        for name, texts in shortcuts.items():
+            for edit, text in zip(self.edits[name], texts):
+                edit.setKeySequence(QKeySequence(text))
+
+    def problem(self):
+        """Reject a shortcut assigned to two actions."""
+        used = {}
+        for name, texts in self.values().items():
+            for text in filter(None, texts):
+                if used.setdefault(text, name) != name:
+                    return (f'{text} is assigned to both '
+                            f'"{self.labels[used[text]]}" and '
+                            f'"{self.labels[name]}".')
+        return None
+
+    def values(self):
+        """Chosen shortcuts of each action."""
+        return {name: [edit.keySequence().toString() for edit in edits]
+                for name, edits in self.edits.items()}
+
+
+class CreateDialog(FormDialog):
+    """Creation of a new database."""
+
+    def __init__(self, parent=None):
+        super().__init__('New database', parent)
+        self.path = self.add_path('Path', self.browse)
+        self.path.setPlaceholderText('/path/to/database')
+        self.subdir = QCheckBox('Folder with data.mdb and lock.mdb')
+        self.subdir.setChecked(True)
+        self.subdir.setToolTip('If unchecked, a single file is created, plus '
+                               'its "-lock" file')
+        self.map_size = QSpinBox()
+        self.map_size.setRange(1, 16 * MIB)
+        self.map_size.setSuffix(' MiB')
+        self.map_size.setValue(core.DEFAULT_MAP_SIZE // MIB)
+        self.map_size.setToolTip('This is the growth limit, not the space '
+                                 'used on creation')
+        self.max_readers = QSpinBox()
+        self.max_readers.setRange(1, 10000)
+        self.max_readers.setValue(core.DEFAULT_MAX_READERS)
+        self.form.addRow('Format', self.subdir)
+        self.form.addRow('Maximum size', self.map_size)
+        self.form.addRow('Maximum readers', self.max_readers)
+
+    def browse(self, edit):
+        """Choose where to create the database."""
+        path, _ = QFileDialog.getSaveFileName(
+            self, 'New database', edit.text())
+        if path:
+            edit.setText(path)
+
+    def problem(self):
+        """Require a path."""
+        return None if self.path.text().strip() else 'Enter a path.'
+
+
+class TableDialog(FormDialog):
+    """Creation of a table."""
+
+    FLAG_TEXTS = {
+        'dupsort': 'Several values per key (dupsort)',
+        'integerkey': 'Native integer keys (integerkey)',
+        'dupfixed': 'Duplicate values of equal size (dupfixed)',
+        'integerdup': 'Integer duplicate values (integerdup)',
+        'reverse_key': 'Sort keys from the end (reverse_key)',
+    }
+
+    def __init__(self, parent=None):
+        super().__init__('New table', parent)
+        self.name = QLineEdit()
+        self.form.addRow('Name', self.name)
+        self.flags = {}
+        for flag, text in self.FLAG_TEXTS.items():
+            self.flags[flag] = QCheckBox(text)
+            self.form.addRow('', self.flags[flag])
+
+    def problem(self):
+        """Require a name."""
+        return None if self.name.text() else 'Enter a name.'
+
+    def values(self):
+        """Chosen name and options."""
+        return self.name.text(), {flag: box.isChecked()
+                                  for flag, box in self.flags.items()}
+
+
+class RecordDialog(FormDialog):
+    """Creation and editing of a record."""
+
+    def __init__(self, codecs, flags, record=None, parent=None):
+        super().__init__('Edit record' if record else 'New record',
+                         parent)
+        self.resize(680, 460)
+        self.record = record
+        fixed = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+        self.key_edit, self.value_edit = QLineEdit(), QPlainTextEdit()
+        self.key_edit.setFont(fixed)
+        self.value_edit.setFont(fixed)
+        self.combos, self.current = {}, {}
+        for part, index, flag in (('key', 0, 'integerkey'),
+                                  ('value', 1, 'integerdup')):
+            codec = codecs[index]
+            if record:
+                codec = core.resolve_codec(record[index], codec, flags[flag])
+                try:
+                    core.to_text(record[index], codec)
+                except ValueError:
+                    codec = 'hex'
+                if part == 'key' and any(
+                        char in record[index] for char in b'\r\n'):
+                    codec = 'hex'  # A one-line field would lose them.
+            elif codec == 'auto':
+                codec = (f'u64-{core.NATIVE_SUFFIX}' if flags[flag]
+                         else 'utf-8')
+            self.combos[part] = make_codec_combo(codec, include_auto=False)
+            self.current[part] = codec
+            self.combos[part].currentTextChanged.connect(
+                lambda codec, part=part: self.change_codec(part, codec))
+        if record:
+            self.set_text('key', core.to_text(record[0],
+                                              self.current['key']))
+            self.set_text('value', core.to_text(record[1],
+                                                self.current['value']))
+        self.form.addRow('Key format', self.combos['key'])
+        self.form.addRow('Key', self.key_edit)
+        self.form.addRow('Value format', self.combos['value'])
+        self.form.addRow('Value', self.value_edit)
+
+    def text(self, part):
+        """Typed text."""
+        return (self.key_edit.text() if part == 'key'
+                else self.value_edit.toPlainText())
+
+    def set_text(self, part, text):
+        """Change the text."""
+        if part == 'key':
+            self.key_edit.setText(text)
+        else:
+            self.value_edit.setPlainText(text)
+
+    def change_codec(self, part, codec):
+        """Convert the typed text to the new format, if possible."""
+        try:
+            raw = core.encode(self.text(part), self.current[part])
+            self.set_text(part, core.to_text(raw, codec))
+        except ValueError:
+            pass  # Keep the text; it is validated on OK.
+        self.current[part] = codec
+
+    def encoded(self, part):
+        """Bytes of the field; the original ones if left untouched."""
+        codec, text = self.current[part], self.text(part)
+        if self.record:
+            raw = self.record[part == 'value']
+            try:
+                original = core.to_text(raw, codec)
+                # The editor normalizes line endings.
+                if original.replace('\r\n', '\n').replace(
+                        '\r', '\n') == text:
+                    return raw
+            except ValueError:
+                pass
+        return core.encode(text, codec)
+
+    def problem(self):
+        """Check that key and value fit their format."""
+        for part, label in (('key', 'The key'), ('value', 'The value')):
+            try:
+                raw = self.encoded(part)
+            except ValueError as exc:
+                return f'{label} is not valid as {self.current[part]}: ' \
+                       f'{exc}'
+            if part == 'key' and not raw:
+                return 'The key cannot be empty.'
+        return None
+
+    def values(self):
+        """Key and value as bytes."""
+        return self.encoded('key'), self.encoded('value')
+
+
+class RestoreDialog(FormDialog):
+    """Restore options."""
+
+    MODES = {
+        core.RESTORE_REPLACE:
+            'Replace the tables in the backup and keep the others',
+        core.RESTORE_MIRROR:
+            'Make the database match the backup (drops other tables)',
+        core.RESTORE_MERGE:
+            'Merge: add and update records without deleting',
+    }
+
+    def __init__(self, can_restore_here, parent=None):
+        super().__init__('Restore', parent)
+        self.source = self.add_path('Backup', self.browse_file)
+        self.source.setPlaceholderText('Folder, LMDB file or dump')
+        folder = make_button('Browse folder…', self.browse_folder)
+        self.form.addRow('', folder)
+        self.here = QRadioButton('Into the open database')
+        self.here.setToolTip('Done in a single transaction: other '
+                             'applications keep working')
+        self.elsewhere = QRadioButton('To a new path')
+        self.here.setEnabled(can_restore_here)
+        self.here.setChecked(can_restore_here)
+        self.elsewhere.setChecked(not can_restore_here)
+        self.form.addRow('Destination', self.here)
+        self.mode = QComboBox()
+        for mode, text in self.MODES.items():
+            self.mode.addItem(text, mode)
+        self.form.addRow('', self.mode)
+        self.safety = QCheckBox('Make a backup first')
+        self.safety.setChecked(True)
+        self.form.addRow('', self.safety)
+        self.form.addRow('', self.elsewhere)
+        self.target = self.add_path('New path', self.browse_target)
+        self.here.toggled.connect(self.update_state)
+        self.update_state()
+
+    def update_state(self):
+        """Enable the fields of the chosen destination."""
+        self.mode.setEnabled(self.here.isChecked())
+        self.safety.setEnabled(self.here.isChecked())
+        self.target.setEnabled(not self.here.isChecked())
+
+    def browse_file(self, edit):
+        """Choose a file."""
+        path, _ = QFileDialog.getOpenFileName(self, 'Backup', edit.text())
+        if path:
+            edit.setText(path)
+
+    def browse_folder(self):
+        """Choose a folder."""
+        path = QFileDialog.getExistingDirectory(self, 'Backup',
+                                                self.source.text())
+        if path:
+            self.source.setText(path)
+
+    def browse_target(self, edit):
+        """Choose the new path."""
+        path, _ = QFileDialog.getSaveFileName(self, 'New path',
+                                              edit.text())
+        if path:
+            edit.setText(path)
+
+    def problem(self):
+        """Require the necessary paths."""
+        if not self.source.text().strip():
+            return 'Enter the backup you want to restore.'
+        if self.elsewhere.isChecked() and not self.target.text().strip():
+            return 'Enter the new path.'
+        return None

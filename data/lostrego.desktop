@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Lostrego
+GenericName=LMDB Database Manager
+GenericName[es]=Gestor de bases de datos LMDB
+GenericName[gl]=Xestor de bases de datos LMDB
+Comment=Browse, query, back up and maintain LMDB databases
+Comment[es]=Explorar, consultar, copiar y mantener bases de datos LMDB
+Comment[gl]=Explorar, consultar, copiar e manter bases de datos LMDB
+Exec=lostrego
+Icon=lostrego
+Terminal=false
+Categories=Development;Database;Qt;
+Keywords=lmdb;database;key-value;query;backup;
+StartupNotify=true
+StartupWMClass=lostrego

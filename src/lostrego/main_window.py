@@ -1,0 +1,1321 @@
+"""Main window.
+
+All LMDB access happens in a single worker thread. This keeps the window
+responsive while another application holds the write lock, and satisfies
+the LMDB rule against opening tables from several threads at once.
+"""
+
+import csv
+import json
+import os
+import threading
+import time
+from pathlib import Path
+
+import lmdb
+from PySide6.QtCore import QSettings, Qt, QTimer
+from PySide6.QtGui import QAction, QFontDatabase, QKeySequence
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QCheckBox,
+    QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QSplitter,
+    QStyle,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QToolButton,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from . import core
+from . import query as query_language
+from .constants import APP_NAME, MIB, ORGANIZATION
+from .dialogs import (
+    CreateDialog,
+    RecordDialog,
+    RestoreDialog,
+    SettingsDialog,
+    ShortcutsDialog,
+    TableDialog,
+)
+from .help import ManualWindow, about_text
+from .widgets import (
+    GridModel,
+    format_size,
+    make_button,
+    make_codec_combo,
+    make_grid,
+)
+from .worker import Job, Worker
+
+DEFAULT_HISTORY_SIZE = 15
+SLOW_JOB_SECONDS = 1.0
+
+QUERY_HELP = '''<p><b>Syntax</b></p>
+<pre>SELECT * | COUNT(*) | field, ...
+  FROM table [WHERE condition]
+  [ORDER BY field [DESC]] [LIMIT n [OFFSET n]]
+DELETE FROM table [WHERE condition]</pre>
+<p><b>DELETE without WHERE deletes every record in the table.</b></p>
+<p><b>Fields:</b> key, value, size and, if the value is JSON,
+value.customer.name or value.lines.0.price</p>
+<p><b>Operators:</b> = != &lt; &lt;= &gt; &gt;= PREFIX CONTAINS LIKE ILIKE
+MATCHES BETWEEN IN IS NULL AND OR NOT</p>
+<p><b>Values:</b> 'text', 12, 1.5, true, false, null, X'00ff'</p>
+<p><b>Comments:</b> -- to the end of the line, /* block */</p>
+<p>The main table is <b>@main</b>. Names with special characters go in
+double quotes.</p>
+<pre>SELECT key, value.name FROM people
+  WHERE key PREFIX 'p:' AND value.age &gt;= 18
+  ORDER BY value.age DESC LIMIT 50</pre>
+<p>Conditions on key joined with AND are fast. Anything else scans the
+whole table.</p>'''
+
+
+class MainWindow(QMainWindow):
+    """Main window."""
+
+    def __init__(self, options):
+        super().__init__()
+        self.options = options
+        self.settings = QSettings(ORGANIZATION, APP_NAME)
+        # Only the worker thread uses the manager.
+        self.manager = core.LmdbManager()
+        self.worker = Worker(self)
+        self.worker.succeeded.connect(self.job_succeeded)
+        self.worker.errored.connect(self.job_failed)
+        self.worker.start()
+        self.pending = []
+        self.generation = 0
+        self.cancel = threading.Event()
+
+        self.is_open = False
+        self.readonly = False
+        self.db_path = ''
+        self.tables = {}
+        self.table = None
+        self.shown_txnid = 0
+        self.page = None
+        self.positions = [None]
+        self.page_filter = b''
+        self.codecs = {}
+        self.result = None
+        self.manual = None
+
+        self.setWindowTitle(APP_NAME)
+        self.resize(1180, 720)
+        self.build_actions()
+        self.build_ui()
+        self.build_shortcuts()
+        self.update_state()
+
+        self.clock = QTimer(self, interval=300)
+        self.clock.timeout.connect(self.update_progress)
+        self.clock.start()
+        self.monitor = QTimer(self, interval=options.refresh_seconds * 1000)
+        self.monitor.timeout.connect(self.check_changes)
+        if options.refresh_seconds:
+            self.monitor.start()
+
+    # -- Construction ------------------------------------------------------
+
+    def build_actions(self):
+        """Create the toolbar and the menus."""
+        bar = self.addToolBar('Main')
+        bar.setMovable(False)
+        bar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        menu = file_menu = self.menuBar().addMenu('&File')
+        icons = QStyle.StandardPixmap
+        self.actions_map = {}
+        for name, text, icon, shortcut, slot in (
+                ('open', 'Open folder…', icons.SP_DirOpenIcon,
+                 QKeySequence.StandardKey.Open, self.open_folder),
+                ('open_file', 'Open file…', icons.SP_FileIcon, None,
+                 self.open_file),
+                ('create', 'New…', icons.SP_FileDialogNewFolder,
+                 QKeySequence.StandardKey.New, self.create_database),
+                ('close', 'Close', icons.SP_DialogCloseButton, None,
+                 self.close_database),
+                (None,) * 5,
+                ('refresh', 'Refresh', icons.SP_BrowserReload,
+                 QKeySequence.StandardKey.Refresh, self.refresh),
+                ('backup', 'Backup…', icons.SP_DialogSaveButton, None,
+                 self.backup),
+                ('restore', 'Restore…', icons.SP_DialogResetButton, None,
+                 self.restore)):
+            if name is None:
+                bar.addSeparator()
+                menu = self.menuBar().addMenu('&Database')
+                continue
+            action = QAction(self.style().standardIcon(icon), text, self)
+            if shortcut is not None:
+                action.setShortcut(shortcut)
+            action.triggered.connect(lambda _=False, slot=slot: slot())
+            bar.addAction(action)
+            menu.addAction(action)
+            self.actions_map[name] = action
+        file_menu.addSeparator()
+        quit_action = file_menu.addAction('Quit', self.close)
+        quit_action.setShortcut('Ctrl+Q')
+        self.actions_map['quit'] = quit_action
+        self.recent_menu = QMenu(self)
+        self.recent_menu.aboutToShow.connect(self.fill_recent)
+        open_button = bar.widgetForAction(self.actions_map['open'])
+        open_button.setMenu(self.recent_menu)
+        open_button.setPopupMode(
+            QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        settings_menu = self.menuBar().addMenu('&Settings')
+        settings = settings_menu.addAction('Settings…', self.edit_settings)
+        settings.setShortcut(QKeySequence.StandardKey.Preferences)
+        self.actions_map['settings'] = settings
+        settings_menu.addAction('Keyboard shortcuts…', self.edit_shortcuts)
+        help_menu = self.menuBar().addMenu('&Help')
+        manual = help_menu.addAction('Manual', self.show_manual)
+        manual.setShortcut(QKeySequence.StandardKey.HelpContents)
+        self.actions_map['manual'] = manual
+        help_menu.addAction('Query syntax', self.show_help)
+        help_menu.addSeparator()
+        help_menu.addAction(f'About {APP_NAME}', self.show_about)
+        bar.addSeparator()
+        self.open_readonly = QCheckBox('Open read-only')
+        self.open_readonly.setChecked(self.options.readonly)
+        bar.addWidget(self.open_readonly)
+
+    def build_ui(self):
+        """Create the window contents."""
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(['Table', 'Records'])
+        self.tree.setRootIsDecorated(False)
+        self.tree.header().setStretchLastSection(False)
+        self.tree.header().setSectionResizeMode(
+            0, QHeaderView.ResizeMode.Stretch)
+        self.tree.setContextMenuPolicy(
+            Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self.table_menu)
+        self.tree.currentItemChanged.connect(self.table_selected)
+        self.table_button = make_button('New table…', self.create_table)
+        self.menu_button = QPushButton('Actions')
+        self.menu_button.setMenu(QMenu(self))
+        self.menu_button.menu().aboutToShow.connect(
+            lambda: self.fill_table_menu(self.menu_button.menu()))
+        side = QWidget()
+        layout = QVBoxLayout(side)
+        layout.addWidget(self.tree)
+        row = QHBoxLayout()
+        row.addWidget(self.table_button)
+        row.addWidget(self.menu_button)
+        layout.addLayout(row)
+
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self.build_data_tab(), 'Data')
+        self.tabs.addTab(self.build_query_tab(), 'Query')
+        self.tabs.addTab(self.build_maintenance_tab(), 'Maintenance')
+        self.tabs.currentChanged.connect(self.tab_changed)
+
+        splitter = QSplitter()
+        splitter.addWidget(side)
+        splitter.addWidget(self.tabs)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([280, 900])
+        self.setCentralWidget(splitter)
+
+        self.path_label = QLabel()
+        self.change_label = QLabel()
+        self.statusBar().addWidget(self.path_label, 1)
+        self.statusBar().addPermanentWidget(self.change_label)
+
+    def build_data_tab(self):
+        """Records tab."""
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        row = QHBoxLayout()
+        self.key_codec, self.value_codec = (make_codec_combo(),
+                                            make_codec_combo())
+        for text, combo in (('Key', self.key_codec),
+                            ('Value', self.value_codec)):
+            row.addWidget(QLabel(text))
+            row.addWidget(combo)
+            combo.currentTextChanged.connect(self.codec_changed)
+        self.filter = QLineEdit()
+        self.filter.setPlaceholderText('Key prefix, then Enter')
+        self.filter.setClearButtonEnabled(True)
+        self.filter.returnPressed.connect(self.apply_filter)
+        self.filter.textChanged.connect(
+            lambda text: None if text else self.apply_filter())
+        row.addWidget(self.filter, 1)
+        self.auto_refresh = QCheckBox('Auto-refresh')
+        self.auto_refresh.setToolTip('Reload when another application '
+                                     'changes the database')
+        self.auto_refresh.setChecked(True)
+        row.addWidget(self.auto_refresh)
+        layout.addLayout(row)
+
+        self.data_model = GridModel(self)
+        self.data_view = make_grid(self.data_model)
+        self.data_view.doubleClicked.connect(lambda _: self.edit_record())
+        self.data_view.selectionModel().selectionChanged.connect(
+            lambda *_: self.update_state())
+        layout.addWidget(self.data_view)
+
+        row = QHBoxLayout()
+        self.add_button = make_button('Add…', self.add_record)
+        self.edit_button = make_button('Edit…', self.edit_record)
+        self.delete_button = make_button('Delete', self.delete_records)
+        self.previous_button = make_button('◀ Previous', self.previous_page)
+        self.next_button = make_button('Next ▶', self.next_page)
+        self.page_label = QLabel()
+        for button in (self.add_button, self.edit_button,
+                       self.delete_button):
+            row.addWidget(button)
+        row.addStretch()
+        row.addWidget(self.page_label)
+        row.addWidget(self.previous_button)
+        row.addWidget(self.next_button)
+        layout.addLayout(row)
+        return tab
+
+    def build_query_tab(self):
+        """Query tab."""
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        splitter = QSplitter(Qt.Orientation.Vertical)
+        self.query_edit = QPlainTextEdit()
+        self.query_edit.setFont(QFontDatabase.systemFont(
+            QFontDatabase.SystemFont.FixedFont))
+        self.query_edit.setPlaceholderText(
+            "SELECT key, value.name FROM people WHERE key PREFIX 'p:' "
+            'LIMIT 50')
+        splitter.addWidget(self.query_edit)
+
+        lower = QWidget()
+        lower_layout = QVBoxLayout(lower)
+        lower_layout.setContentsMargins(0, 0, 0, 0)
+        row = QHBoxLayout()
+        self.run_button = make_button('Run', self.run_query)
+        self.cancel_button = make_button('Cancel', self.cancel.set)
+        self.export_button = make_button('Export…', self.export_result)
+        self.help_button = make_button('Help', self.show_help)
+        self.query_label = QLabel()
+        self.query_label.setWordWrap(True)
+        for button in (self.run_button, self.cancel_button,
+                       self.export_button, self.help_button):
+            row.addWidget(button)
+        row.addWidget(self.query_label, 1)
+        lower_layout.addLayout(row)
+        self.query_model = GridModel(self)
+        lower_layout.addWidget(make_grid(self.query_model))
+        splitter.addWidget(lower)
+        splitter.setSizes([140, 460])
+        layout.addWidget(splitter)
+        return tab
+
+    def build_maintenance_tab(self):
+        """Maintenance tab."""
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        self.stats_form = QFormLayout()
+        self.stats_labels = {}
+        for name, text in (
+                ('path', 'Path'), ('file', 'File'), ('map', 'Map'),
+                ('free', 'Reusable'), ('txn', 'Last transaction'),
+                ('readers', 'Reader slots'),
+                ('key', 'Longest key')):
+            self.stats_labels[name] = QLabel('—')
+            self.stats_labels[name].setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextSelectableByMouse)
+            self.stats_form.addRow(text, self.stats_labels[name])
+        layout.addLayout(self.stats_form)
+        self.stats_table = QTableWidget(0, 5)
+        self.stats_table.setHorizontalHeaderLabels(
+            ['Table', 'Records', 'Size', 'Levels', 'Options'])
+        self.stats_table.setEditTriggers(
+            QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.stats_table.verticalHeader().hide()
+        self.stats_table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(self.stats_table, 2)
+
+        row = QHBoxLayout()
+        self.maintenance_buttons = {
+            'check': make_button(
+                'Check', self.check_database,
+                'Reads every record and verifies the counts'),
+            'readers': make_button(
+                'Readers', self.show_readers,
+                'Lists the readers and releases those of dead processes'),
+            'sync': make_button('Sync', self.sync_database,
+                                'Forces a flush to disk'),
+            'resize': make_button('Resize…', self.resize_database),
+            'compact': make_button(
+                'Compact…', self.compact_database,
+                'Requires that no other application has the database open'),
+            'dump': make_button('Dump to text…', self.dump_database,
+                                'mdb_dump and mdb_load format'),
+        }
+        for button in self.maintenance_buttons.values():
+            row.addWidget(button)
+        row.addStretch()
+        layout.addLayout(row)
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setFont(QFontDatabase.systemFont(
+            QFontDatabase.SystemFont.FixedFont))
+        self.log.setPlaceholderText('Operation log')
+        layout.addWidget(self.log, 1)
+        return tab
+
+    # -- Keyboard shortcuts ------------------------------------------------
+
+    def build_shortcuts(self):
+        """Collect the actions whose shortcuts can be configured."""
+        self.shortcut_actions = dict(self.actions_map)
+        for name, text, button, keys in (
+                ('run', 'Run query', self.run_button, ['F9', 'Ctrl+Return']),
+                ('cancel', 'Cancel query', self.cancel_button, []),
+                ('export', 'Export result…', self.export_button, []),
+                ('add', 'Add record…', self.add_button, []),
+                ('edit', 'Edit record…', self.edit_button, []),
+                ('delete', 'Delete records', self.delete_button, []),
+                ('previous', 'Previous page', self.previous_button, []),
+                ('next', 'Next page', self.next_button, [])):
+            action = QAction(text, self)
+            action.setShortcuts([QKeySequence(key) for key in keys])
+            # A disabled button ignores click().
+            action.triggered.connect(lambda _=False, button=button:
+                                     button.click())
+            # Attached to its tab, it only works while the tab is visible.
+            button.parentWidget().addAction(action)
+            self.shortcut_actions[name] = action
+        self.default_shortcuts = {
+            name: self.shortcut_texts(action)
+            for name, action in self.shortcut_actions.items()}
+        self.apply_shortcuts()
+
+    @staticmethod
+    def shortcut_texts(action):
+        """Main and alternative shortcuts; empty if not assigned."""
+        texts = [keys.toString() for keys in action.shortcuts()]
+        return (texts + ['', ''])[:2]
+
+    def apply_shortcuts(self):
+        """Assign the configured shortcuts, or the default ones."""
+        for name, action in self.shortcut_actions.items():
+            texts = self.settings.value(f'shortcuts/{name}',
+                                        self.default_shortcuts[name])
+            action.setShortcuts([QKeySequence(text) for text in texts
+                                 if text])
+        self.run_button.setToolTip(', '.join(
+            keys.toString(QKeySequence.SequenceFormat.NativeText)
+            for keys in self.shortcut_actions['run'].shortcuts()))
+
+    def edit_shortcuts(self):
+        """Change the keyboard shortcuts."""
+        dialog = ShortcutsDialog(
+            {name: (action.text(), self.shortcut_texts(action))
+             for name, action in self.shortcut_actions.items()},
+            self.default_shortcuts, self)
+        if dialog.exec():
+            for name, texts in dialog.values().items():
+                if texts == self.default_shortcuts[name]:
+                    self.settings.remove(f'shortcuts/{name}')
+                else:
+                    self.settings.setValue(f'shortcuts/{name}', texts)
+            self.apply_shortcuts()
+
+    # -- Help --------------------------------------------------------------
+
+    def show_manual(self):
+        """Show the manual, in a window that does not block this one."""
+        if self.manual is None:
+            self.manual = ManualWindow(self)
+        self.manual.show()
+        self.manual.raise_()
+        self.manual.activateWindow()
+
+    def show_about(self):
+        """Show the program information."""
+        QMessageBox.about(self, f'About {APP_NAME}', about_text())
+
+    # -- Jobs --------------------------------------------------------------
+
+    def submit(self, title, function, done=None, failed=None, quiet=False):
+        """Queue a job. ``done`` receives the result in the window."""
+        job = Job(title, function, done, failed, quiet, self.generation)
+        self.pending.append(job)
+        self.worker.jobs.put(job)
+        self.update_state()
+
+    def job_succeeded(self, job, result):
+        """Deliver the result of a job."""
+        self.pending.remove(job)
+        self.update_progress()
+        # Ignore requests made for a database that is no longer open.
+        if job.done and job.generation == self.generation:
+            job.done(result)
+        self.update_state()
+
+    def job_failed(self, job, error):
+        """Report the error of a job."""
+        self.pending.remove(job)
+        self.update_progress()
+        self.update_state()
+        if job.quiet or job.generation != self.generation:
+            return
+        if job.failed and job.failed(error):
+            return
+        if isinstance(error, core.CancelledError):
+            self.query_label.setText(str(error))
+            return
+        if isinstance(error, lmdb.MapFullError):
+            self.offer_resize(job)
+            return
+        self.write_log(f'{job.title}: {error}')
+        QMessageBox.critical(self, job.title, str(error))
+
+    def offer_resize(self, job):
+        """Offer to grow the map and repeat the operation."""
+        def show(stats):
+            size = stats.map_size * 2
+            if self.confirm(
+                    'Database full',
+                    f'The maximum size has been reached '
+                    f'({format_size(stats.map_size)}). Nothing from this '
+                    'operation was saved.\n\n'
+                    f'Grow to {format_size(size)} and repeat it?\n\n'
+                    'Other applications must support the change '
+                    '(MDB_MAP_RESIZED) or reopen the database.'):
+                self.submit('Grow', lambda: self.manager.resize(size))
+                self.submit(job.title, job.function, job.done, job.failed)
+        self.submit('Read size', self.manager.stats, show)
+
+    def update_progress(self):
+        """Show what the worker thread is doing."""
+        visible = [job for job in self.pending if not job.quiet]
+        if not visible:
+            if self.statusBar().currentMessage():
+                self.statusBar().clearMessage()
+            return
+        job = visible[0]
+        elapsed = time.monotonic() - job.started if job.started else 0
+        if elapsed > SLOW_JOB_SECONDS:
+            self.statusBar().showMessage(
+                f'{job.title}: {elapsed:.0f} s. If another application is '
+                'writing, this has to wait until it finishes.')
+
+    def confirm(self, title, text):
+        """Ask for confirmation, with "No" as the default."""
+        buttons = QMessageBox.StandardButton
+        return QMessageBox.question(
+            self, title, text, buttons.Yes | buttons.No,
+            buttons.No) == buttons.Yes
+
+    def write_log(self, text):
+        """Add a line to the operation log."""
+        self.log.appendPlainText(f'{time.strftime("%H:%M:%S")}  {text}')
+
+    def update_state(self):
+        """Enable or disable controls according to the state."""
+        busy = any(not job.quiet for job in self.pending)
+        ready = self.is_open and not busy
+        writable = ready and not self.readonly
+        selected = len(self.selected_rows())
+        for name in ('close', 'refresh', 'backup'):
+            self.actions_map[name].setEnabled(ready)
+        for name in ('open', 'open_file', 'create', 'restore'):
+            self.actions_map[name].setEnabled(not busy)
+        self.recent_menu.setEnabled(not busy)
+        self.table_button.setEnabled(writable)
+        self.menu_button.setEnabled(writable)
+        self.add_button.setEnabled(writable and self.page is not None)
+        self.edit_button.setEnabled(writable and selected == 1)
+        self.delete_button.setEnabled(writable and selected > 0)
+        self.previous_button.setEnabled(ready and len(self.positions) > 1)
+        self.next_button.setEnabled(
+            ready and self.page is not None
+            and self.page.next_pos is not None)
+        self.run_button.setEnabled(ready)
+        self.cancel_button.setEnabled(
+            any(job.title == 'Query' for job in self.pending))
+        self.export_button.setEnabled(bool(self.result
+                                           and self.result.rows))
+        for name, button in self.maintenance_buttons.items():
+            button.setEnabled(ready if name in ('check', 'readers', 'dump')
+                              else writable)
+        mode = ' (read-only)' if self.readonly else ''
+        self.path_label.setText(f'{self.db_path}{mode}' if self.is_open
+                                else 'No database open')
+
+    # -- Opening -----------------------------------------------------------
+
+    def open_folder(self):
+        """Choose a folder-based database."""
+        path = QFileDialog.getExistingDirectory(self, 'Open LMDB database',
+                                                self.last_folder())
+        if path:
+            self.open_database(path)
+
+    def open_file(self):
+        """Choose a single-file database or a data.mdb file."""
+        path, _ = QFileDialog.getOpenFileName(
+            self, 'Open LMDB database', self.last_folder(),
+            'LMDB (*.mdb *.lmdb *.db);;All files (*)')
+        if path:
+            self.open_database(path)
+
+    def last_folder(self):
+        """Initial folder of the dialogs."""
+        recent = self.recent()
+        return str(Path(recent[0]).parent) if recent else ''
+
+    def recent(self):
+        """Recently opened databases."""
+        value = self.settings.value('recent', [])
+        return [value] if isinstance(value, str) else list(value or [])
+
+    def history_size(self):
+        """Maximum number of recent databases to remember."""
+        return self.settings.value('history_size', DEFAULT_HISTORY_SIZE,
+                                   type=int)
+
+    def save_recent(self, paths):
+        """Store the recent databases, up to the configured number."""
+        self.settings.setValue('recent', paths[:self.history_size()])
+
+    def edit_settings(self):
+        """Change the application settings."""
+        dialog = SettingsDialog(self.history_size(), self)
+        if dialog.exec():
+            self.settings.setValue('history_size',
+                                   dialog.history_size.value())
+            self.save_recent(self.recent())
+
+    def fill_recent(self):
+        """Fill the recent databases menu of the Open button."""
+        self.recent_menu.clear()
+        if not self.recent():
+            self.recent_menu.addAction('No recent databases').setEnabled(
+                False)
+        for path in self.recent():
+            self.recent_menu.addAction(
+                path, lambda path=path: self.open_database(path))
+
+    def open_database(self, path, readonly=None):
+        """Open an existing database."""
+        if readonly is None:
+            readonly = self.open_readonly.isChecked()
+        self.reset()
+
+        def work():
+            return self._open(lambda: self.manager.open(
+                path, readonly=readonly, max_dbs=self.options.max_dbs))
+
+        self.submit('Open', work, self.opened)
+
+    def create_database(self):
+        """Create a new database."""
+        dialog = CreateDialog(self)
+        if not dialog.exec():
+            return
+        path, subdir = dialog.path.text().strip(), dialog.subdir.isChecked()
+        map_size = dialog.map_size.value() * MIB
+        max_readers = dialog.max_readers.value()
+        self.reset()
+
+        def work():
+            return self._open(lambda: self.manager.create(
+                path, subdir, map_size, self.options.max_dbs, max_readers))
+
+        self.submit('Create', work, self.opened)
+
+    def _open(self, function):
+        """Runs in the worker thread."""
+        self.manager.close()
+        function()
+        return str(self.manager.path), self.manager.readonly
+
+    def opened(self, state):
+        """The database is now open."""
+        self.db_path, self.readonly = state
+        self.is_open = True
+        recent = [self.db_path] + [path for path in self.recent()
+                                   if path != self.db_path]
+        self.save_recent(recent)
+        self.setWindowTitle(f'{Path(self.db_path).name} — {APP_NAME}')
+        self.write_log(f'Opened {self.db_path}')
+        self.refresh()
+
+    def close_database(self):
+        """Close the database."""
+        self.reset()
+        self.submit('Close', self.manager.close)
+
+    def reset(self):
+        """Forget everything about the open database."""
+        self.generation += 1
+        self.is_open, self.readonly = False, False
+        self.db_path, self.tables, self.table = '', {}, None
+        self.page, self.positions = None, [None]
+        self.page_filter, self.codecs, self.result = b'', {}, None
+        self.shown_txnid = 0
+        self.tree.clear()
+        self.data_model.load([], [])
+        self.query_model.load([], [])
+        self.stats_table.setRowCount(0)
+        for label in (*self.stats_labels.values(),):
+            label.setText('—')
+        for label in (self.page_label, self.query_label,
+                      self.change_label):
+            label.clear()
+        self.setWindowTitle(APP_NAME)
+        self.update_state()
+
+    # -- Tables ------------------------------------------------------------
+
+    def refresh(self, quiet=False):
+        """Reload the tables and the current page."""
+        if self.is_open:
+            self.submit('Read tables', self.manager.stats,
+                        lambda stats: self.show_tables(stats, quiet),
+                        quiet=quiet)
+
+    def show_tables(self, stats, quiet=False):
+        """Show the table list and the statistics."""
+        self.show_stats(stats)
+        previous = self.table
+        self.tables = {table.name: table for table in stats.tables}
+        self.tree.blockSignals(True)
+        self.tree.clear()
+        selected = None
+        for table in stats.tables:
+            item = QTreeWidgetItem([table.label, f'{table.entries:n}'])
+            item.setData(0, Qt.ItemDataRole.UserRole, (table.name,))
+            item.setTextAlignment(1, Qt.AlignmentFlag.AlignRight)
+            flags = [flag for flag, active in table.flags.items() if active]
+            item.setToolTip(0, ', '.join(flags) or 'No options')
+            self.tree.addTopLevelItem(item)
+            if table.name == previous:
+                selected = item
+        if self.page is None and len(stats.tables) > 1:
+            # On opening, the first named table is usually the useful one.
+            selected = self.tree.topLevelItem(1)
+        if selected is None:
+            selected = self.tree.topLevelItem(0)
+        self.tree.setCurrentItem(selected)
+        self.tree.blockSignals(False)
+        name = selected.data(0, Qt.ItemDataRole.UserRole)[0]
+        if self.page is None or name != previous:
+            self.select_table(name)
+        else:
+            self.load_page(quiet)
+
+    def table_selected(self, item, _previous=None):
+        """The user chose a table."""
+        if item is not None:
+            self.select_table(item.data(0, Qt.ItemDataRole.UserRole)[0])
+
+    def select_table(self, name):
+        """Show a table from the beginning."""
+        self.table = name
+        self.positions, self.page_filter = [None], b''
+        codecs = self.codecs.get(name, ('auto', 'auto'))
+        for widget in (self.filter, self.key_codec, self.value_codec):
+            widget.blockSignals(True)
+        self.filter.clear()
+        self.key_codec.setCurrentText(codecs[0])
+        self.value_codec.setCurrentText(codecs[1])
+        for widget in (self.filter, self.key_codec, self.value_codec):
+            widget.blockSignals(False)
+        self.load_page()
+
+    def table_menu(self, position):
+        """Context menu of a table."""
+        if self.tree.itemAt(position) and self.menu_button.isEnabled():
+            menu = QMenu(self)
+            self.fill_table_menu(menu)
+            menu.exec(self.tree.viewport().mapToGlobal(position))
+
+    def fill_table_menu(self, menu):
+        """Actions on the selected table."""
+        menu.clear()
+        menu.addAction('Query', self.query_table)
+        menu.addAction('Dump to text…',
+                       lambda: self.dump_database([self.table]))
+        menu.addSeparator()
+        rename = menu.addAction('Rename…', self.rename_table)
+        menu.addAction('Duplicate…', self.copy_table)
+        menu.addSeparator()
+        menu.addAction('Empty…', self.clear_table)
+        drop = menu.addAction('Drop…', self.drop_table)
+        rename.setEnabled(self.table is not None)
+        drop.setEnabled(self.table is not None)
+
+    def table_label(self):
+        """Visible name of the selected table."""
+        return core.MAIN_LABEL if self.table is None else self.table
+
+    def create_table(self):
+        """Create a table."""
+        dialog = TableDialog(self)
+        if dialog.exec():
+            name, flags = dialog.values()
+            self.submit('Create table',
+                        lambda: self.manager.create_table(name, **flags),
+                        lambda _: self.go_to_table(name))
+
+    def go_to_table(self, name):
+        """Refresh and leave ``name`` selected."""
+        self.table = name
+        self.positions, self.page_filter = [None], b''
+        self.filter.blockSignals(True)
+        self.filter.clear()
+        self.filter.blockSignals(False)
+        self.refresh()
+
+    def ask_name(self, title, text):
+        """Ask for a table name."""
+        name, accepted = QInputDialog.getText(self, title, 'New name:',
+                                              text=text)
+        return name if accepted and name != self.table else ''
+
+    def rename_table(self):
+        """Rename the selected table."""
+        name = self.ask_name('Rename table', self.table)
+        source = self.table
+        if name and self.confirm(
+                'Rename table',
+                f'LMDB cannot rename: "{source}" will be copied to "{name}" '
+                'and the original dropped, all in one transaction. '
+                'Applications using the old name will no longer find it.'
+                '\n\nContinue?'):
+            self.submit('Rename table',
+                        lambda: self.manager.rename_table(source, name),
+                        lambda _: self.go_to_table(name))
+
+    def copy_table(self):
+        """Duplicate the selected table."""
+        name = self.ask_name('Duplicate table', f'{self.table_label()}_copy')
+        source = self.table
+        if name:
+            self.submit('Duplicate table',
+                        lambda: self.manager.copy_table(source, name),
+                        lambda _: self.go_to_table(name))
+
+    def clear_table(self):
+        """Empty the selected table."""
+        name, label = self.table, self.table_label()
+        if self.confirm('Empty table',
+                        f'Every record in "{label}" will be deleted for '
+                        'all applications. Continue?'):
+            self.submit('Empty table',
+                        lambda: self.manager.clear_table(name),
+                        lambda _: self.go_to_table(name))
+
+    def drop_table(self):
+        """Drop the selected table."""
+        name = self.table
+        if self.confirm('Drop table',
+                        f'"{name}" will be dropped with all its records. '
+                        'Applications using it will fail. '
+                        'Continue?'):
+            self.submit('Drop table',
+                        lambda: self.manager.drop_table(name),
+                        lambda _: self.go_to_table(None))
+
+    # -- Records -----------------------------------------------------------
+
+    def load_page(self, quiet=False):
+        """Read the current page in a short transaction."""
+        request = (self.table, self.positions[-1], self.page_filter)
+        limit = self.options.page_size
+
+        def done(page):
+            if request == (self.table, self.positions[-1],
+                           self.page_filter):
+                self.show_page(page)
+
+        self.submit('Read records', lambda: self.manager.page(
+            *request, limit=limit), done, self.page_failed, quiet)
+
+    def page_failed(self, error):
+        """If another application dropped the table, refresh the list."""
+        if isinstance(error, core.ManagerError):
+            self.write_log(str(error))
+            self.table, self.page = None, None
+            self.refresh()
+            return True
+        return False
+
+    def show_page(self, page):
+        """Show a page, keeping the selection."""
+        records = {self.page.records[row] for row in self.selected_rows()
+                   } if self.page else set()
+        keys = {record[0] for record in records}
+        scroll = self.data_view.verticalScrollBar().value()
+        same_page = self.page is not None and records
+        self.page = page
+        self.shown_txnid = page.txnid
+        self.change_label.clear()
+        self.render_page()
+        if same_page:
+            selection = self.data_view.selectionModel()
+            flag = selection.SelectionFlag
+            for row, record in enumerate(page.records):
+                if record in records or (not page.flags['dupsort']
+                                         and record[0] in keys):
+                    selection.select(self.data_model.index(row, 0),
+                                     flag.Select | flag.Rows)
+            self.data_view.verticalScrollBar().setValue(scroll)
+        self.update_state()
+
+    def render_page(self):
+        """Prepare the page texts with the chosen codecs."""
+        page = self.page
+        codecs = self.key_codec.currentText(), self.value_codec.currentText()
+        rows = [[core.display(core.decode(key, codecs[0],
+                                          page.flags['integerkey'])),
+                 core.display(core.decode(value, codecs[1],
+                                          page.flags['integerdup'])),
+                 format_size(len(value))]
+                for key, value in page.records]
+        self.data_model.load(['Key', 'Value', 'Size'], rows)
+        header = self.data_view.horizontalHeader()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.data_view.setColumnWidth(2, 90)
+        self.page_label.setText(f'Page {len(self.positions)} · '
+                                f'{len(rows)} records')
+
+    def selected_rows(self):
+        """Selected rows."""
+        if self.page is None:
+            return []
+        return [index.row() for index
+                in self.data_view.selectionModel().selectedRows()]
+
+    def codec_changed(self):
+        """Change how the data is interpreted."""
+        self.codecs[self.table] = (self.key_codec.currentText(),
+                                   self.value_codec.currentText())
+        if self.page is not None:
+            self.render_page()
+            self.update_state()
+
+    def apply_filter(self):
+        """Filter by key prefix."""
+        if not self.is_open or self.page is None:
+            return
+        codec = self.key_codec.currentText()
+        if self.filter.text() and (codec in core.INT_CODECS
+                                   or self.page.flags['integerkey']):
+            QMessageBox.information(
+                self, 'Filter', 'The prefix does not apply to integer keys. '
+                'Use the Query tab instead, for example: key >= 100')
+            return
+        try:
+            prefix = core.encode(self.filter.text(),
+                                 'hex' if codec == 'hex' else 'utf-8')
+        except ValueError as exc:
+            QMessageBox.warning(self, 'Filter', str(exc))
+            return
+        if prefix != self.page_filter:
+            self.page_filter, self.positions = prefix, [None]
+            self.load_page()
+
+    def next_page(self):
+        """Next page."""
+        self.positions.append(self.page.next_pos)
+        self.data_view.clearSelection()
+        self.load_page()
+
+    def previous_page(self):
+        """Previous page."""
+        self.positions.pop()
+        self.data_view.clearSelection()
+        self.load_page()
+
+    def current_codecs(self):
+        """Codecs chosen for key and value."""
+        return self.key_codec.currentText(), self.value_codec.currentText()
+
+    def add_record(self):
+        """Add a record."""
+        dialog = RecordDialog(self.current_codecs(), self.page.flags,
+                              parent=self)
+        if dialog.exec():
+            self.save_record(self.table, *dialog.values(), None)
+
+    def edit_record(self):
+        """Edit the selected record."""
+        if not self.edit_button.isEnabled():
+            return
+        table, page = self.table, self.page
+        record = page.records[self.selected_rows()[0]]
+        dialog = RecordDialog(self.current_codecs(), page.flags, record,
+                              self)
+        if dialog.exec() and dialog.values() != record:
+            self.save_record(table, *dialog.values(), record)
+
+    def save_record(self, table, key, value, original, force=False):
+        """Save and, if there is a conflict, ask."""
+        def failed(error):
+            if not isinstance(error, core.ConflictError):
+                return False
+            if self.confirm('Conflict', f'{error}\n\nOverwrite it with your '
+                            'data?'):
+                self.save_record(table, key, value, original, True)
+            else:
+                self.refresh()
+            return True
+
+        self.submit('Save record', lambda: self.manager.save_record(
+            table, key, value, original, force),
+            lambda _: self.refresh(), failed)
+
+    def delete_records(self):
+        """Delete the selected records."""
+        table = self.table
+        records = [self.page.records[row] for row in self.selected_rows()]
+
+        def done(result):
+            if result[1]:
+                QMessageBox.warning(
+                    self, 'Delete', f'{result[1]} records were not deleted '
+                    'because another application changed them.')
+            self.refresh()
+
+        if self.confirm('Delete', f'Delete {len(records)} records from '
+                                  f'"{self.table_label()}"?'):
+            self.submit('Delete records',
+                        lambda: self.manager.delete_records(table, records),
+                        done)
+
+    # -- Changes made by other applications --------------------------------
+
+    def check_changes(self):
+        """Check whether any process has committed a transaction."""
+        modal = QApplication.activeModalWidget() is not None
+        if self.is_open and not self.pending and not modal:
+            self.submit('Watch', self.manager.last_txnid, self.show_change,
+                        quiet=True)
+
+    def show_change(self, txnid):
+        """Announce the changes or load them."""
+        if self.page is None or txnid == self.shown_txnid:
+            return
+        if self.auto_refresh.isChecked():
+            self.refresh(quiet=True)
+        else:
+            self.change_label.setText('● The database has changed')
+
+    # -- Queries -----------------------------------------------------------
+
+    def query_table(self):
+        """Prepare a query on the selected table."""
+        name = (core.MAIN_LABEL if self.table is None
+                else f'"{self.table}"')
+        self.query_edit.setPlainText(f'SELECT * FROM {name} LIMIT 100')
+        self.tabs.setCurrentIndex(1)
+        self.run_query()
+
+    def run_query(self):
+        """Run the typed query."""
+        try:
+            query = query_language.parse(self.query_edit.toPlainText())
+        except query_language.QueryError as exc:
+            self.query_label.setText(str(exc))
+            return
+        codecs = self.codecs.get(query.table, ('auto', 'auto'))
+        self.cancel.clear()
+        self.query_label.setText('Running…')
+        start = time.monotonic()
+        if query.action == 'delete':
+            self.submit('Query', lambda: query_language.execute_delete(
+                self.manager, query, codecs, self.cancel, dry_run=True),
+                lambda count: self.confirm_delete(query, codecs, count),
+                self.query_failed)
+            return
+
+        def done(result):
+            self.show_result(result, time.monotonic() - start)
+
+        self.submit('Query', lambda: query_language.execute(
+            self.manager, query, codecs, self.cancel), done,
+            self.query_failed)
+
+    def query_failed(self, error):
+        """Show the error next to the query."""
+        if isinstance(error, lmdb.MapFullError):
+            return False
+        self.query_label.setText(str(error))
+        return True
+
+    def show_result(self, result, elapsed):
+        """Show the result of a query."""
+        self.result = result
+        self.query_model.load(result.columns, [
+            [core.display(value) for value in row] for row in result.rows])
+        text = (f'{len(result.rows)} rows · {result.scanned} records '
+                f'read · {elapsed * 1000:.0f} ms')
+        if not result.ranged:
+            text += ' · not narrowed by key'
+        if result.truncated:
+            text += ' · there are more; add LIMIT to see them'
+        self.query_label.setText(text)
+
+    def confirm_delete(self, query, codecs, count):
+        """Confirm a DELETE showing the number of affected records."""
+        if query.where is None:
+            label = core.MAIN_LABEL if query.table is None else query.table
+            self.query_label.setText(f'{count} records in the table')
+            text = (f'There is no WHERE: every record in "{label}" '
+                    f'({count}) will be deleted for all applications, '
+                    'including any added before you confirm. Continue?')
+        else:
+            self.query_label.setText(f'{count} records match the condition')
+            text = (f'Delete {count} records?\n\nIf another application '
+                    'writes before you confirm, the condition will be '
+                    'applied to the data as it is at that moment.')
+        if count and self.confirm('DELETE', text):
+            self.submit('Query', lambda: query_language.execute_delete(
+                self.manager, query, codecs, self.cancel), self.deleted,
+                self.query_failed)
+
+    def deleted(self, count):
+        """A DELETE has finished."""
+        self.query_label.setText(f'{count} records deleted')
+        self.write_log(f'DELETE: {count} records')
+        self.refresh()
+
+    def export_result(self):
+        """Save the result as CSV or JSON."""
+        path, _ = QFileDialog.getSaveFileName(
+            self, 'Export', 'query.csv', 'CSV (*.csv);;JSON (*.json)')
+        if not path:
+            return
+        try:
+            with open(path, 'w', encoding='utf-8', newline='') as handle:
+                if path.lower().endswith('.json'):
+                    json.dump([dict(zip(self.result.columns, row))
+                               for row in self.result.rows], handle,
+                              ensure_ascii=False, indent=2,
+                              default=core.display)
+                else:
+                    writer = csv.writer(handle)
+                    writer.writerow(self.result.columns)
+                    writer.writerows(self.query_model.rows)
+        except OSError as exc:
+            QMessageBox.critical(self, 'Export', str(exc))
+
+    def show_help(self):
+        """Syntax help."""
+        QMessageBox.information(self, 'Queries', QUERY_HELP)
+
+    # -- Backups -----------------------------------------------------------
+
+    def backup(self):
+        """Hot backup."""
+        folder = QFileDialog.getExistingDirectory(
+            self, 'Backup folder',
+            self.settings.value('backup_folder', self.last_folder()))
+        if folder:
+            self.settings.setValue('backup_folder', folder)
+            self.submit('Backup', lambda: self.manager.backup(folder),
+                        self.backed_up)
+
+    def backed_up(self, path):
+        """The backup has finished."""
+        self.write_log(f'Backup created and checked: {path}')
+        QMessageBox.information(self, 'Backup', f'Backup created at:\n{path}')
+
+    def dump_database(self, names=None):
+        """Dump the database, or some tables, to text."""
+        path, _ = QFileDialog.getSaveFileName(
+            self, 'Dump to text', f'{Path(self.db_path).name}.dump')
+        if path:
+            self.submit('Dump', lambda: self.manager.dump(path, names),
+                        lambda total: self.write_log(
+                            f'{total} records dumped to {path}'))
+
+    def restore(self):
+        """Restore a backup or a dump."""
+        dialog = RestoreDialog(self.is_open and not self.readonly, self)
+        if not dialog.exec():
+            return
+        source = dialog.source.text().strip()
+        if dialog.elsewhere.isChecked():
+            target = dialog.target.text().strip()
+            self.submit('Restore',
+                        lambda: core.restore_to(source, target),
+                        lambda _: self.restored_elsewhere(target))
+            return
+        mode, safety = dialog.mode.currentData(), dialog.safety.isChecked()
+        folder = None
+        if safety:
+            folder = QFileDialog.getExistingDirectory(
+                self, 'Folder for the prior backup',
+                self.settings.value('backup_folder', self.last_folder()))
+            if not folder:
+                return
+        if not self.confirm(
+                'Restore', f'{dialog.mode.currentText()}.\n\nThe change '
+                f'affects every application using {self.db_path}. '
+                'Continue?'):
+            return
+
+        def work():
+            saved = self.manager.backup(folder) if folder else None
+            return saved, *self.manager.restore(source, mode)
+
+        self.submit('Restore', work, self.restored)
+
+    def restored(self, result):
+        """The restore has finished."""
+        saved, tables, records = result
+        if saved:
+            self.write_log(f'Prior backup: {saved}')
+        text = f'Restored {tables} tables and {records} records'
+        self.write_log(text)
+        QMessageBox.information(self, 'Restore', text)
+        self.refresh()
+
+    def restored_elsewhere(self, target):
+        """Offer to open the database restored elsewhere."""
+        self.write_log(f'Restored to {target}')
+        if self.confirm('Restore', f'Restored to {target}. Open it?'):
+            self.open_database(target)
+
+    # -- Maintenance -------------------------------------------------------
+
+    def tab_changed(self, index):
+        """Refresh the statistics when entering Maintenance."""
+        if index == 2 and self.is_open:
+            self.submit('Statistics', self.manager.stats, self.show_stats,
+                        quiet=True)
+
+    def show_stats(self, stats):
+        """Show the statistics."""
+        used = stats.used_pages * stats.page_size
+        free = stats.free_pages * stats.page_size
+        labels = self.stats_labels
+        labels['path'].setText(stats.path)
+        labels['file'].setText(format_size(stats.file_size))
+        labels['map'].setText(
+            f'{format_size(used)} of {format_size(stats.map_size)} '
+            f'({used / stats.map_size:.1%})')
+        labels['free'].setText(
+            f'{format_size(free)} in free pages, approx.')
+        labels['txn'].setText(str(stats.last_txnid))
+        labels['readers'].setText(
+            f'{stats.num_readers} used of {stats.max_readers}')
+        labels['key'].setText(f'{stats.max_key_size} bytes')
+        self.stats_table.setRowCount(len(stats.tables))
+        for row, table in enumerate(stats.tables):
+            flags = [flag for flag, active in table.flags.items() if active]
+            for column, text in enumerate((
+                    table.label, f'{table.entries:n}',
+                    format_size(table.pages * stats.page_size),
+                    str(table.depth), ', '.join(flags))):
+                item = QTableWidgetItem(text)
+                if column in (1, 2, 3):
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight
+                                          | Qt.AlignmentFlag.AlignVCenter)
+                self.stats_table.setItem(row, column, item)
+
+    def check_database(self):
+        """Check the database."""
+        def done(result):
+            total, problems = result
+            self.write_log(f'Check: {total} records read, '
+                           f'{len(problems)} problems')
+            for problem in problems:
+                self.write_log(f'  {problem}')
+        self.submit('Check', self.manager.check, done)
+
+    def show_readers(self):
+        """List the readers and release the dead ones."""
+        def done(result):
+            self.write_log(f'Dead readers released: {result[0]}')
+            self.log.appendPlainText(result[1].strip())
+        self.submit('Readers', lambda: (self.manager.clean_readers(),
+                                        self.manager.readers()), done)
+
+    def sync_database(self):
+        """Force a flush to disk."""
+        self.submit('Sync', self.manager.sync,
+                    lambda _: self.write_log('Synced to disk'))
+
+    def resize_database(self):
+        """Change the maximum size."""
+        self.submit('Read size', self.manager.stats, self.ask_size)
+
+    def ask_size(self, stats):
+        """Ask for the new size."""
+        size, accepted = QInputDialog.getInt(
+            self, 'Resize',
+            'Maximum size in MiB.\nOther applications must support '
+            'the change or reopen the database.',
+            stats.map_size // MIB, 1, 16 * MIB)
+        if accepted:
+            self.submit('Resize',
+                        lambda: self.manager.resize(size * MIB),
+                        lambda _: self.resized(size))
+
+    def resized(self, size):
+        """The size has changed."""
+        self.write_log(f'Maximum size: {size} MiB')
+        self.refresh()
+
+    def compact_database(self):
+        """Compact in place, if nobody else is using the database."""
+        def done(result):
+            before, after, keep = result
+            self.write_log(f'Compacted: {format_size(before)} → '
+                           f'{format_size(after)}')
+            self.write_log(f'Original file kept at {keep}')
+            self.refresh()
+        if self.confirm(
+                'Compact',
+                'The database will be rewritten without its free pages. No '
+                'other application may have it open; if one does, nothing '
+                'will be touched.\n\nThe original file is kept next to it '
+                'with the extension .old; delete it when no longer needed. '
+                'Continue?'):
+            self.submit('Compact', self.manager.compact_in_place, done)
+
+    # -- Shutdown ----------------------------------------------------------
+
+    def closeEvent(self, event):  # noqa: N802
+        """Close the database before quitting."""
+        self.cancel.set()
+        self.monitor.stop()
+        self.worker.jobs.put(Job('Close', self.manager.close))
+        self.worker.jobs.put(None)
+        self.pending = []
+        self.generation += 1
+        self.worker.succeeded.disconnect()
+        self.worker.errored.disconnect()
+        while not self.worker.wait(3000):
+            if self.confirm(
+                    'Quit', 'An operation is in progress, perhaps waiting for '
+                    'another application to finish writing.\n\nQuit without '
+                    'waiting? Anything not yet committed will not be saved; '
+                    'the database will not be damaged.'):
+                self.settings.sync()
+                # The thread is waiting inside LMDB and cannot be interrupted.
+                os._exit(0)
+        event.accept()

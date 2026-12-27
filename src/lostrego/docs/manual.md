@@ -1,0 +1,889 @@
+# Lostrego manual
+
+Lostrego is a graphical manager for LMDB databases. It is designed for
+databases that other applications are using at the same time: it opens them
+with locking, keeps its transactions short and never overwrites a record that
+another application has changed in the meantime.
+
+This manual has two parts. The first one describes the program. The second
+one, [LMDB internals](#lmdb-internals), explains how LMDB works inside, which
+is what makes many of the program's messages and limits understandable.
+
+## Quick start
+
+1. Choose *File > Open folder…* and select the folder that contains
+   `data.mdb`. If your database is a single file, use *Open file…*.
+2. Select a table on the left. Its records appear in the *Data* tab.
+3. Type the beginning of a key in the filter and press Enter to narrow the
+   list, or go to the *Query* tab to search by content.
+4. Before changing anything important, use *Backup…*. It can be done while
+   other applications are working.
+
+To look without any risk of changing something, tick *Open read-only* before
+opening.
+
+## Command line
+
+```
+lostrego [--db-path PATH] [--readonly] [--page-size N] [--max-dbs N]
+         [--refresh-seconds N] [--version] [--help]
+```
+
+All of them are optional:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--db-path` | none | Database to open at startup: a folder or a file |
+| `--readonly` | off | Start with *Open read-only* ticked |
+| `--page-size` | 500 | Records shown per page in the *Data* tab |
+| `--max-dbs` | 512 | Maximum number of tables that can be opened |
+| `--refresh-seconds` | 2 | Interval between checks for changes made by other applications; 0 disables them |
+
+`--page-size` is unrelated to the page size of LMDB. If a database has more
+tables than `--max-dbs`, they cannot be listed and the error `MDB_DBS_FULL`
+appears; start the program with a larger value.
+
+## Opening and creating databases
+
+### The two formats
+
+LMDB stores a database in one of two ways:
+
+| Format | Data | Lock file | How to open it |
+| --- | --- | --- | --- |
+| Folder | `folder/data.mdb` | `folder/lock.mdb` | *Open folder…* |
+| Single file | `name` | `name-lock` | *Open file…* |
+
+If you choose a `data.mdb` file with *Open file…*, Lostrego opens its folder.
+This is deliberate: opened as a single file it would use a different lock
+file, the other applications would not see the locks and the data could be
+corrupted.
+
+### Opening
+
+The maximum size is taken from the database itself, so opening does not change
+it. The database must exist; opening never creates one.
+
+The arrow next to *Open folder…* in the toolbar lists the most recently opened
+databases, newest first. The list includes the ones you create. How many are
+remembered is set in [Settings](#settings).
+
+### Read-only
+
+*Open read-only* applies to the next database you open, not to the current
+one. In this mode LMDB itself rejects writes, and the buttons that modify data
+are disabled. The status bar shows *(read-only)*.
+
+A read-only database still needs its lock file, because readers register in
+it. You therefore need write permission on the lock file, unless the whole
+file system is mounted read-only.
+
+### Creating
+
+*File > New…* asks for:
+
+- **Path**: the folder or file to create. It must not contain a database.
+- **Format**: a folder with `data.mdb` and `lock.mdb`, or a single file.
+- **Maximum size**: the growth limit, 1 GiB by default. It is not the space
+  used on creation, which is a few KiB on Linux. It can be raised later with
+  [Resize](#resize).
+- **Maximum readers**: how many simultaneous readers there can be, adding up
+  all applications; 126 by default.
+
+## The main window
+
+- **Menus**: *File* opens, creates and closes databases, and quits the
+  program; *Database* refreshes, backs up and restores; *Settings* has the
+  settings and the keyboard shortcuts; and *Help* has this manual.
+- **Toolbar**: the actions of the *File* and *Database* menus, except *Quit*.
+- **Table list**, on the left: every table with its number of records. The
+  first one, `@main`, is the [main table](#tables-and-the-main-table).
+- **Tabs**: *Data*, *Query* and *Maintenance*.
+- **Status bar**: the path of the database and, when something takes more than
+  a second, what is running and for how long.
+
+All operations run one after another in a separate thread, so the window keeps
+responding even if one of them has to wait. The usual reason for a wait is
+another application holding the write lock: LMDB allows a single writer.
+
+## Tables
+
+*New table…* creates a table. The *Actions* button, or right-clicking a table,
+offers the rest. They are not available in read-only mode.
+
+| Action | What it does |
+| --- | --- |
+| Query | Runs `SELECT * FROM table LIMIT 100` in the *Query* tab |
+| Dump to text… | Writes this table in [text format](#text-dumps) |
+| Rename… | Copies the table under a new name and drops the original |
+| Duplicate… | Copies the table under a new name |
+| Empty… | Deletes every record and keeps the table |
+| Drop… | Deletes the table and its records |
+
+LMDB cannot rename tables, which is why *Rename…* copies. It is done in a
+single transaction: the other applications see either the old name or the new
+one, never both or neither. The copy temporarily needs free space for a second
+copy of the table.
+
+`@main` cannot be renamed or dropped. Emptying it deletes its own records and
+leaves the other tables alone.
+
+### Table options
+
+They are chosen on creation and cannot be changed afterwards.
+
+| Option | LMDB flag | Effect |
+| --- | --- | --- |
+| dupsort | `MDB_DUPSORT` | A key can have several values, kept sorted |
+| dupfixed | `MDB_DUPFIXED` | The values of a key all have the same size, and are stored more compactly |
+| integerdup | `MDB_INTEGERDUP` | The duplicate values are native integers |
+| integerkey | `MDB_INTEGERKEY` | The keys are native integers and sort as numbers |
+| reverse_key | `MDB_REVERSEKEY` | Keys are compared from the last byte to the first |
+
+*integerdup* implies *dupfixed*, and *dupfixed* implies *dupsort*; Lostrego
+adds them for you. Hovering over a table in the list shows its options.
+
+With *dupsort* the values are limited to 511 bytes, the same as keys. With
+*integerkey* all the keys of the table must have the same size, 4 or 8 bytes.
+
+## Data tab
+
+### Browsing
+
+Records are shown in key order, a page at a time, with *Previous* and *Next*.
+A page ends earlier than usual if it exceeds 64 MiB. Cells show at most 300
+characters; hover for more, or open the record.
+
+No transaction stays open between pages. If another application adds or
+deletes records meanwhile, the next page reflects it.
+
+### Filter
+
+It shows the keys that start with a text. Press Enter to apply it; clearing it
+shows everything again. If the *Key* format is `hex`, type the prefix in
+hexadecimal. It does not apply to integer keys: use a query such as
+`key >= 100`.
+
+### Formats
+
+LMDB stores bytes and knows nothing about types. The *Key* and *Value* lists
+tell Lostrego how to interpret them; changing them never changes the data. The
+choice is kept for each table while the database is open, and queries use it
+too.
+
+| Format | Interpretation |
+| --- | --- |
+| `auto` | Chosen for each record, as described below |
+| `utf-8` | Text |
+| `json` | JSON document |
+| `hex` | Bytes in hexadecimal |
+| `u32-be`, `u64-be` | Unsigned integer of 4 or 8 bytes, big-endian |
+| `u32-le`, `u64-le` | Unsigned integer of 4 or 8 bytes, little-endian |
+
+`auto` works like this:
+
+1. If the table declares native integers and the size is 4 or 8 bytes, it is
+   an integer.
+2. If it is not valid UTF-8, or has control characters, it is shown as bytes:
+   `0x00ff`.
+3. If it starts with `{` or `[` and is valid JSON, it is JSON.
+4. Otherwise it is text.
+
+Data that does not fit the chosen format is shown as bytes.
+
+### Adding, editing and deleting
+
+*Add…* and *Edit…* (or a double click) open the record form, with a format for
+the key and another for the value. Changing the format converts what is
+already typed, if possible. On accepting, both are checked against their
+format. If you do not touch a field, its exact bytes are kept.
+
+*Delete* removes the selected records after asking; several can be selected
+with Ctrl or Shift.
+
+Keys cannot be empty nor longer than 511 bytes.
+
+### Changes made by other applications
+
+**Conflicts.** When you save, Lostrego checks, inside the write transaction,
+that the record is still as you read it. If another application has changed or
+deleted it, or if the new key already exists, it tells you and asks whether to
+overwrite it. When deleting, records that have changed are skipped and you are
+told how many.
+
+**Automatic refresh.** Every two seconds, by default, Lostrego looks at the
+number of the last transaction. If it has changed:
+
+- with *Auto-refresh* ticked, it reloads the page, keeping your selection;
+- otherwise, the status bar says *The database has changed*, and you decide
+  when to press *Refresh*.
+
+## Query tab
+
+Type a query and press **F9**, **Ctrl+Enter** or *Run*. *Cancel* interrupts a
+long one. *Help* shows a summary of the syntax.
+
+A query sees a snapshot of the database: changes committed while it runs do
+not affect it.
+
+### Syntax
+
+```
+SELECT * | COUNT(*) | field [, field...]
+    FROM table [WHERE condition]
+    [ORDER BY field [ASC | DESC]] [LIMIT n [OFFSET n]]
+
+DELETE FROM table [WHERE condition]
+```
+
+Keywords can be written in upper or lower case, and a final `;` is optional.
+Only one query runs at a time. There are no joins, no functions other than
+`COUNT(*)`, and no `INSERT` or `UPDATE`: use the *Data* tab to add and edit.
+
+### Tables and fields
+
+The main table is `@main`. A table name must go in double quotes if it has
+spaces or special characters, contains two hyphens in a row, starts with a
+digit or is a keyword:
+
+```sql
+SELECT * FROM "my table"
+```
+
+| Field | Contents |
+| --- | --- |
+| `key` | The key |
+| `value` | The whole value |
+| `size` | Size of the value in bytes |
+| `value.a.b` | Inside a JSON value, member `b` of member `a` |
+| `value.list.0` | Inside a JSON value, first element of `list` |
+
+A path that needs special characters also goes in double quotes, including the
+beginning: `"value.first name"`. `*` is the same as `key, value`.
+
+### Literals
+
+| Literal | Example |
+| --- | --- |
+| Text | `'Ana'`; a quote is written twice: `'it''s'` |
+| Number | `12`, `-3`, `1.5`, `2e6` |
+| Logical | `true`, `false` |
+| Null | `null` |
+| Bytes | `X'00ff'`, compared with the original bytes |
+
+### Operators
+
+| Operator | True if |
+| --- | --- |
+| `=` `!=` `<>` `<` `<=` `>` `>=` | The comparison holds |
+| `BETWEEN a AND b` | It is between both, inclusive |
+| `IN (a, b, …)` | It is equal to any of them |
+| `PREFIX 'text'` | It starts with the text |
+| `CONTAINS 'text'` | It contains the text |
+| `LIKE 'pattern'` | It matches; `%` is any text and `_` any character |
+| `ILIKE 'pattern'` | Like `LIKE`, ignoring case |
+| `MATCHES 'regex'` | The Python regular expression is found in it |
+| `IS NULL`, `IS NOT NULL` | The field is null or missing, or the opposite |
+
+They are combined with `AND`, `OR`, `NOT` and parentheses. `NOT` can also go
+before the operator: `key NOT LIKE 'a%'`. `AND` binds more tightly than `OR`.
+
+Some details worth knowing:
+
+- Different types are never equal: a number is not equal to a logical value.
+  The exception is a number stored as text, which is compared as a number if
+  the literal is a number.
+- If a JSON path is missing in a record, every comparison is false, including
+  `!=`. Use `IS NULL` to find those records.
+- `CONTAINS`, `LIKE` and the like, applied to a value that is a JSON document,
+  search its text.
+
+### Comments
+
+`--` starts a comment that ends with the line. `/* */` encloses one that can
+span several lines; it cannot be nested. Inside quotes they are plain text.
+
+```sql
+-- Customers with recent orders
+SELECT key, value.name       -- only two fields
+  FROM customers
+  WHERE key PREFIX 'c:' /* AND value.active = true */
+```
+
+### Examples
+
+```sql
+SELECT COUNT(*) FROM people WHERE value.age >= 18
+```
+
+```sql
+SELECT key, value.name, value.address.city FROM people
+  WHERE value.address.city IN ('Lugo', 'Vigo') AND NOT value.age < 18
+  ORDER BY value.age DESC LIMIT 20 OFFSET 40
+```
+
+```sql
+SELECT key, size FROM images WHERE size > 100000 ORDER BY size DESC
+```
+
+```sql
+SELECT * FROM events WHERE key BETWEEN '2026-01-01' AND '2026-02-01'
+```
+
+```sql
+SELECT key FROM sessions WHERE value MATCHES '^(tmp|old)-[0-9]+'
+```
+
+### Results
+
+Under the query you will see how many rows there are, how many records had to
+be read and how long it took. Without `LIMIT`, at most 1000 rows are shown and
+a message says if there are more.
+
+*Export…* saves the result shown. As CSV, the values are written as you see
+them; as JSON, numbers, lists and documents keep their type.
+
+### Deleting with a query
+
+`DELETE` first counts the matching records and asks for confirmation. The
+condition is applied again when you confirm, to the data as it is then.
+
+```sql
+DELETE FROM sessions WHERE value.expired = true
+```
+
+**Without `WHERE` it deletes every record in the table.** The confirmation
+says so explicitly. The table and its options are kept.
+
+There is no undo. Everything is deleted in one transaction, so either all of
+it is deleted or nothing is.
+
+### Fast and slow queries
+
+LMDB has a single index: the key. A query is fast if its conditions on `key`
+allow going straight to a range of keys. Otherwise it reads the whole table,
+and the result says *not narrowed by key*.
+
+These conditions narrow the scan, alone or joined with `AND`:
+
+- `key` with `=`, `<`, `<=`, `>`, `>=` or `BETWEEN`
+- `key PREFIX 'text'`
+- `key LIKE 'text%'`, up to the first `%` or `_`
+
+These do not: anything joined with `OR`, `IN`, `NOT`, `!=`, `CONTAINS`,
+`ILIKE`, `MATCHES`, or conditions on `value` or `size`. In a *reverse_key*
+table nothing does. With integer keys, numbers narrow the scan if the order of
+the bytes matches that of the numbers: native integers in an *integerkey*
+table, or a big-endian format in a normal one.
+
+If an `AND` has one fast condition, the rest are only checked within that
+range, so adding a condition on `key` speeds up any query.
+
+## Backups
+
+### Making a backup
+
+*Backup…* asks for a folder and creates in it a copy named after the database
+plus the date and time. It is a consistent snapshot, made while the other
+applications keep reading and writing. The copy is compacted, so it is usually
+smaller than the original, and it is a normal LMDB database that can be opened
+directly.
+
+It is written under a temporary name ending in `.partial` and opened to check
+it before getting its final name. A backup without that ending is complete.
+
+Do not copy `data.mdb` with the file manager while it is in use: the copy may
+mix data from different moments.
+
+### Text dumps
+
+*Dump to text…* writes the whole database, in the *Maintenance* tab, or one
+table, in the *Actions* menu. The format is that of the `mdb_dump` and
+`mdb_load` tools. It takes more space than a backup, but it does not depend on
+the architecture of the machine, so it is the way to move data between systems
+with different byte order or word size. Native integers are the exception:
+they are dumped as they are, byte by byte.
+
+### Restoring
+
+*Restore…* accepts a backup folder, an LMDB file or a text dump, and offers
+two destinations.
+
+**Into the open database.** The contents are rewritten in a single
+transaction. The other applications keep working and see the previous data
+until it finishes; if anything fails, nothing changes. There are three modes:
+
+| Mode | Tables in the backup | Other tables |
+| --- | --- | --- |
+| Replace | Replaced | Kept |
+| Mirror | Replaced | Dropped |
+| Merge | Records added or updated | Kept |
+
+Replacing also recreates a table if its options differ from the backup. In
+merge mode, and always for `@main`, the options must match.
+
+*Make a backup first* is ticked by default; it asks where to leave it.
+
+**To a new path.** It creates a new database and offers to open it.
+
+## Maintenance tab
+
+### Statistics
+
+| Line | Meaning |
+| --- | --- |
+| Path | Where the database is |
+| File | Size of the data file |
+| Map | Space used, out of the maximum size |
+| Reusable | Approximate space in free pages, which LMDB will reuse |
+| Last transaction | Number of the last committed write |
+| Reader slots | Highest number of slots used so far, and the maximum |
+| Longest key | Limit for keys, in bytes |
+
+The table below shows the records, size, levels of the tree and options of
+each table.
+
+### Check
+
+It reads every record of every table and verifies that there are as many as
+LMDB believes. It detects damaged structures. It cannot detect an altered
+value, because LMDB 0.9 does not store checksums.
+
+### Readers
+
+It lists the readers, with their process, thread and transaction, and releases
+the slots of processes that died without closing. See
+[Readers and the growing file](#readers-and-the-growing-file).
+
+### Sync
+
+It forces everything pending to disk. It only matters if some application
+writes without syncing (`MDB_NOSYNC` or `MDB_NOMETASYNC`); Lostrego always
+syncs.
+
+### Resize
+
+It changes the maximum size. It cannot be smaller than the space in use. The
+other applications must support the change; see
+[The memory map](#the-memory-map). If a write does not fit, Lostrego offers to
+double the size and repeat it.
+
+### Compact
+
+It rewrites the database without its free pages, which returns the space to
+the system. It needs exclusive use: if another application has it open,
+nothing is touched. The original is kept next to it with the extension `.old`;
+delete it when you no longer need it.
+
+It is only available on Linux and macOS. If you cannot close the other
+applications, make a backup instead, which is already compacted.
+
+Compacting often makes little sense: the free pages are going to be reused. It
+is worth it after deleting a large part of the data.
+
+## Settings
+
+### History size
+
+*Settings > Settings…* sets how many recent databases are remembered: 15 by
+default, up to 100. With 0 there is no history. Reducing it forgets the oldest
+ones.
+
+### Keyboard shortcuts
+
+*Settings > Keyboard shortcuts…* sets a main and an alternative shortcut for
+each action. The same shortcut cannot be used twice. *Restore Defaults* fills
+in the original ones:
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+O | Open folder |
+| Ctrl+N | New database |
+| Ctrl+Q | Quit |
+| F5 | Refresh |
+| F9, Ctrl+Enter | Run query |
+| F1 | This manual |
+
+They can vary with the desktop. The shortcuts of the *Data* and *Query*
+buttons only work while their tab is visible.
+
+### Where they are stored
+
+On Linux, in `~/.config/lostrego/Lostrego.conf`: the history, the shortcuts
+you have changed and the last backup folder. Nothing is stored in your
+databases.
+
+## Troubleshooting
+
+| Symptom | Cause and solution |
+| --- | --- |
+| *If another application is writing, this has to wait* | Another process holds the write lock. It ends when that process commits or dies. |
+| *Database full* (`MDB_MAP_FULL`) | The maximum size has been reached. Accept the offer to grow it, or use *Resize…*. |
+| `MDB_DBS_FULL` | More tables than `--max-dbs`. Start with a larger value. |
+| `MDB_READERS_FULL` | No reader slots left. Use *Readers* to release those of dead processes. |
+| `MDB_BAD_VALSIZE` | A key longer than 511 bytes, a value longer than that in a *dupsort* table, or a wrong size in one of integers. |
+| *Table … no longer exists* | Another application has dropped it. The list is refreshed. |
+| *Another application has the database open*, when compacting | Close the others, or make a backup, which is compacted. |
+| The file is huge but there is little data | Free pages. Look at *Reusable*, and see [Readers and the growing file](#readers-and-the-growing-file). |
+| The file does not shrink after deleting | It is normal in LMDB. Use *Compact…*. |
+
+## Precautions
+
+- **Do not use LMDB on network drives.** Neither the memory map nor the locks
+  are reliable there.
+- **Beware of applications that open without locking** (`MDB_NOLOCK`,
+  `lock=False` in Python). Neither LMDB nor Lostrego can see them. Do not
+  write or compact while there are any.
+- **Never delete the lock file while the database is in use.** A process that
+  opens it afterwards would create another one and would not see the locks of
+  the previous ones.
+- **Backups, dumps, checks and long queries hold a snapshot.** While they run,
+  the file can grow if others are writing.
+
+# LMDB internals
+
+LMDB (Lightning Memory-Mapped Database) was written by Howard Chu for
+OpenLDAP. It is a library, not a server: each application opens the file
+directly, and they coordinate through the lock file. This part describes
+version 0.9, the one Lostrego uses. The figures are those of a 64-bit system
+with 4 KiB pages.
+
+## Overview
+
+Four ideas explain almost everything:
+
+1. **It is an ordered map** from keys to values, both of them plain bytes.
+2. **The file is mapped in memory.** Reading a record means following
+   pointers; there is no cache of its own nor copies.
+3. **Pages in use are never overwritten.** A write copies the pages it
+   modifies and finally changes which one is the root.
+4. **One writer and many readers**, which do not block each other.
+
+The consequence is an engine without a write-ahead log, without background
+threads and without recovery after a crash: the file is always in a valid
+state.
+
+## The memory map
+
+On opening, LMDB reserves a range of virtual addresses as large as the
+*maximum size* (`mapsize`) and maps the file there. This is why the size has
+to be decided beforehand. It is not reserved in RAM nor, on Linux, on disk:
+the file grows as pages are used.
+
+The operating system decides which parts are in RAM. Memory monitors usually
+attribute those pages to the process, although the system can discard them at
+any time.
+
+The map is read-only, unless `MDB_WRITEMAP` is used. An error in an
+application therefore causes a segmentation fault instead of damaging the
+data. Writes are done with ordinary system calls.
+
+**Changing the size.** The size is stored in the database with the next
+commit. When another process has the database open with a smaller size and
+finds pages beyond its map, its next transaction fails with
+`MDB_MAP_RESIZED`. It has to adopt the new size, calling
+`mdb_env_set_mapsize` with 0, or reopen. Lostrego does it on its own; not
+every application does.
+
+## The file
+
+The data file is a sequence of pages of the same size, that of a page of the
+operating system when it was created. They are numbered from 0:
+
+```
++--------+--------+--------+--------+--------+--------+---
+| meta 0 | meta 1 | page 2 | page 3 | page 4 | page 5 | ...
++--------+--------+--------+--------+--------+--------+---
+```
+
+A new database takes 8 KiB: the two meta pages.
+
+There is no fixed place for anything else. Each remaining page is of one of
+these types:
+
+| Type | Contents |
+| --- | --- |
+| Branch | Keys that separate ranges, and the page where each one continues |
+| Leaf | Keys and their values |
+| Overflow | A value too large for a leaf, in consecutive pages |
+| Free | Nothing in use; available for later writes |
+
+The file uses the byte order and word size of the machine. It cannot be moved
+between machines where they differ; use a [text dump](#text-dumps).
+
+### Meta pages
+
+They are the entry point. Each one contains:
+
+| Data | Use |
+| --- | --- |
+| Magic number `0xBEEFC0DE` and version | Recognize the file |
+| Map size | The maximum size |
+| Free page table | Its descriptor, with its root |
+| Main table | Its descriptor, with its root |
+| Last page | Last page in use in the file |
+| Transaction number | Which one wrote this meta page |
+
+There are two because they take turns: transaction *n* writes in meta page
+*n* mod 2. On opening, the one with the higher transaction number is used. The
+other one describes the previous state, which is still complete.
+
+### Branches and leaves
+
+Each page starts with a 16-byte header: its number, its type and the limits of
+its free space. Then comes a list of 2-byte offsets, sorted by key, which
+grows towards the end. The nodes are placed from the end towards the
+beginning:
+
+```
++--------+-----------------+--------------+------+------+------+
+| header | offsets 0 1 2 → |  free space  | ← n2 | n0   | n1   |
++--------+-----------------+--------------+------+------+------+
+```
+
+Inserting only moves the offsets, not the data. A key is found by binary
+search in the list. Each node has an 8-byte header with its sizes, followed by
+the key and, in leaves, the value.
+
+### Large values
+
+A node must fit twice in a page. With 4 KiB pages that leaves about 2 KB for
+header, key and value together. A larger value goes to overflow pages: as many
+as necessary, consecutive, with the leaf keeping only the number of the first.
+
+- A value of 2100 bytes takes a whole 4 KiB page. Many values slightly over
+  the limit waste a lot of space.
+- Very large values need that many consecutive free pages. If there are only
+  scattered ones, the file grows although there is free space.
+
+## The B+ tree
+
+Each table is a B+ tree. The branches guide the search and all the records are
+in the leaves:
+
+```
+                  [ -  | m ]                 root (branch)
+                 /          \
+        [ - | f ]            [ m | t ]       branches
+        /      \             /       \
+   [a b c]   [f g k]    [m n p]   [t x z]    leaves
+```
+
+The number of levels is what the *Maintenance* tab calls *Levels*. As each
+branch leads to many pages, it grows very slowly: with short keys, three or
+four levels are enough for millions of records. Finding a key costs reading
+one page per level.
+
+When a page fills up it splits in two, and the separating key goes up to the
+branch. If the root splits, the tree gains a level. When a page is left almost
+empty it is merged with a neighbour.
+
+The leaves are not linked to each other, unlike in other B+ trees: with
+copy-on-write, changing one would force changing its neighbours. Cursors
+remember the path from the root and go up and down it to advance.
+
+### Order of the keys
+
+Keys are compared byte by byte, as `memcmp` does, and a shorter one goes
+before the longer ones that begin with it. Some practical consequences:
+
+- `'10'` goes before `'9'`. Pad with zeros: `'0009'`, `'0010'`.
+- Upper case goes before lower case, and accented letters after `z`.
+- Binary integers sort as numbers only if they are big-endian, except in
+  *integerkey* tables.
+- Dates such as `2026-01-31` sort correctly.
+
+As related keys are next to each other, a common design is to use prefixes
+such as `user:0042:orders`, which allow reading a group with a single search.
+
+Keys can have up to 511 bytes. It is a limit fixed when the library is
+compiled.
+
+## Tables and the main table
+
+A database contains, at the lowest level, two trees with their root in the
+meta page: the free page table and the main table.
+
+The named tables are records of the main table. The key is the name, and the
+value is a 48-byte descriptor, marked as such:
+
+| Data | Bytes |
+| --- | --- |
+| Auxiliary value, such as the size of *dupfixed* values | 4 |
+| Options | 2 |
+| Levels | 2 |
+| Number of branch, leaf and overflow pages | 3 × 8 |
+| Number of records | 8 |
+| Page number of the root | 8 |
+
+So changing a record in a named table also rewrites its descriptor in the main
+one, and the main table changes with every commit.
+
+An application can also store its own records in the main table. Lostrego
+shows them in `@main` and hides the descriptors, which it recognizes by asking
+LMDB. If an application only uses the main table, `@main` is all you will see.
+
+The number of tables open at the same time is limited by `maxdbs`, which each
+process chooses on opening. It is not stored in the file.
+
+### Several values per key
+
+In a *dupsort* table, the values of a key are kept sorted. While there are
+few, they are stored within the node itself, as a small page. When they no
+longer fit, they become a separate tree in which the values act as keys. This
+is why they share their 511-byte limit.
+
+With *dupfixed*, those pages store the values one after another without headers
+or offsets, which saves space.
+
+## Transactions
+
+### Copy-on-write
+
+Suppose that a transaction modifies the record `n`:
+
+```
+ before                         after the commit
+
+ meta 0 (txn 6) → root A        meta 0 (txn 6) → root A   previous
+                  /    \        meta 1 (txn 7) → root A'  current
+                 B      C                        /    \
+                                                B      C'
+```
+
+1. The leaf `C` is copied to a new page, `C'`, and changed there.
+2. The branch that pointed to `C` has to point to `C'`, so it is copied too,
+   and so on up to the root.
+3. On committing, the new pages are written and synced to disk.
+4. Finally the meta page whose turn it is gets written, and synced.
+
+The last step is what makes the change real. If the power fails before it, the
+current meta page is still the previous one and nothing it points to has been
+touched. There is nothing to repair.
+
+It follows that:
+
+- **Changing one byte writes several pages**: one per level of the table, plus
+  those of the main and free page tables.
+- **Each commit waits for the disk.** Grouping many changes in a transaction
+  is much faster than making one for each.
+- Unmodified pages, such as `B`, are shared by both versions.
+
+### Isolation
+
+A read transaction notes the number of the last transaction and uses its root
+until it ends. It sees the database exactly as it was at that moment, whatever
+happens afterwards. It takes no locks: it does not wait for the writer nor
+make it wait.
+
+Write transactions are serialized with a lock shared by all processes. There
+cannot be two at once, so there are no conflicts between them, nor deadlocks
+within a database.
+
+LMDB does not protect against something more subtle: reading a record,
+deciding, and writing it later in *another* transaction. Someone may have
+changed it in between. This is why Lostrego compares the record again before
+saving it.
+
+### Reusing pages
+
+After a commit, the previous versions of the pages (`A` and `C` in the
+example) are no longer needed by the current state, but some reader may be
+using them. LMDB records them in the free page table: the key is the number of
+the transaction that freed them and the value, the list of pages.
+
+A writer that needs pages looks there first, and takes those freed before the
+oldest reader started. Only if there are none does the file grow.
+
+The free pages are not returned to the system: **the file never shrinks**.
+Copying it leaving out the free pages is the only way, and that is what
+*Compact…* and the backups do.
+
+## The lock file
+
+It contains no data. It is a small area of shared memory with:
+
+- the lock for writing and the one for registering readers;
+- the number of the last transaction;
+- the reader table: one slot of 64 bytes for each, with its process, its
+  thread and the transaction it is reading.
+
+With 126 readers it takes 8 KiB. It is rebuilt when the first process opens
+the database, so it does not have to be included in backups.
+
+If a process dies while writing, its transaction simply never happened. On
+Linux the next writer recovers the lock automatically.
+
+### Readers and the growing file
+
+A reader prevents reusing any page freed after it started. If it stays open
+for hours, everything written in those hours takes up new space.
+
+The effect is large. In a test with 200 small writes on the same record, the
+file stayed at 57 KB; repeating them with a reader open, it grew to 3 MB. When
+the reader ends, the space becomes reusable, but the file keeps its size.
+
+There are two typical causes:
+
+- **An application that keeps a read transaction open**, by mistake or because
+  it takes long. *Maintenance > Readers* shows which process it is: the one
+  with the lowest transaction number.
+- **A process that died while reading.** Its slot is left occupied. The
+  *Readers* button also releases those.
+
+For this reason Lostrego closes its transaction after reading each page and
+does not keep any open while you look at the data.
+
+## Durability
+
+By default each commit ends when the data is on disk. Some applications give
+that up in exchange for speed:
+
+| Flag | What is risked if the system crashes |
+| --- | --- |
+| none | Nothing |
+| `MDB_NOMETASYNC` | The last transaction may be lost; the database stays valid |
+| `MDB_NOSYNC` | The last ones may be lost, and the database can be corrupted if the system reorders the writes |
+| `MDB_WRITEMAP` with `MDB_MAPASYNC` | As with `MDB_NOSYNC` |
+
+This concerns crashes of the operating system or power cuts. If only the
+application dies, the system still writes what it had received. Lostrego uses
+none of these flags.
+
+LMDB trusts the disk: without checksums, it does not notice if the hardware
+returns altered data. Backups remain necessary.
+
+## Limits
+
+| Limit | Value |
+| --- | --- |
+| Size of a key | 1 to 511 bytes |
+| Size of a value | About 4 GiB; 511 bytes with *dupsort* |
+| Simultaneous writers | 1 |
+| Simultaneous readers | 126 by default, set by whoever creates the lock file |
+| Open tables | The `maxdbs` of each process |
+| Size of the database | The maximum size, which can be raised |
+
+## When to use LMDB
+
+It is a good fit for data that is read much more than it is written, by one or
+several processes on the same machine: caches, indexes, directories,
+configuration, or training data.
+
+It is a poor fit for many concurrent writers, for access over a network, or
+for data that needs searches by several fields, since it has no secondary
+indexes. An application can maintain one by hand, as another table whose key
+is the field and whose value is the main key; written in the same transaction,
+both are always consistent.
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| Environment | What this manual calls a database: a data file and its lock file |
+| Database, sub-database, DBI | In the LMDB documentation, what this manual calls a table |
+| Commit | Make the changes of a transaction permanent |
+| Cursor | A position in a table, to read it in order |
+| Page | Unit of storage, usually 4 KiB |
+| Snapshot | The state of the database seen by a reader |
+| Txnid | Number of a transaction; it increases with each commit |

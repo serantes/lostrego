@@ -1,0 +1,36 @@
+# Python bytecode and caches.
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+_*
+
+# Packaging.
+build/
+dist/
+*.egg-info/
+
+# Virtual environments.
+.venv/
+venv/
+
+# Coverage reports.
+.coverage
+htmlcov/
+
+# LMDB databases and dumps created while developing.
+*.mdb
+*.lmdb
+*.dump
+
+# Desktop and editor leftovers.
+.directory
+*.swp
+*~
+
+# Only the shared VS Code settings are versioned.
+.vscode/*
+!.vscode/settings.json
+!.vscode/launch.json
+!.vscode/tasks.json
+!.vscode/extensions.json
