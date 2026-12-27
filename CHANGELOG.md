@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The *Data* tab can also be filtered by a text contained in the value.
+
 ## 0.1.0
 
 - First version as a Python package, based on the prototype.

@@ -114,7 +114,8 @@ class MainWindow(QMainWindow):
         self.shown_txnid = 0
         self.page = None
         self.positions = [None]
-        self.page_filter = b''
+        self.page_filter = (b'', None)
+        self.page_cancel = threading.Event()
         self.codecs = {}
         self.result = None
         self.manual = None
@@ -253,13 +254,18 @@ class MainWindow(QMainWindow):
             row.addWidget(QLabel(text))
             row.addWidget(combo)
             combo.currentTextChanged.connect(self.codec_changed)
-        self.filter = QLineEdit()
-        self.filter.setPlaceholderText('Key prefix, then Enter')
-        self.filter.setClearButtonEnabled(True)
-        self.filter.returnPressed.connect(self.apply_filter)
-        self.filter.textChanged.connect(
-            lambda text: None if text else self.apply_filter())
-        row.addWidget(self.filter, 1)
+        self.filter, self.value_filter = QLineEdit(), QLineEdit()
+        for edit, text in ((self.filter, 'Key prefix, then Enter'),
+                           (self.value_filter,
+                            'Text in the value, then Enter')):
+            edit.setPlaceholderText(text)
+            edit.setClearButtonEnabled(True)
+            edit.returnPressed.connect(self.apply_filter)
+            edit.textChanged.connect(
+                lambda text: None if text else self.apply_filter())
+            row.addWidget(edit, 1)
+        self.value_filter.setToolTip(
+            'Case-sensitive. It may have to read the whole table')
         self.auto_refresh = QCheckBox('Auto-refresh')
         self.auto_refresh.setToolTip('Reload when another application '
                                      'changes the database')
@@ -668,10 +674,12 @@ class MainWindow(QMainWindow):
     def reset(self):
         """Forget everything about the open database."""
         self.generation += 1
+        self.page_cancel.set()
         self.is_open, self.readonly = False, False
         self.db_path, self.tables, self.table = '', {}, None
         self.page, self.positions = None, [None]
-        self.page_filter, self.codecs, self.result = b'', {}, None
+        self.page_filter, self.codecs = (b'', None), {}
+        self.result = None
         self.shown_txnid = 0
         self.tree.clear()
         self.data_model.load([], [])
@@ -732,14 +740,17 @@ class MainWindow(QMainWindow):
     def select_table(self, name):
         """Show a table from the beginning."""
         self.table = name
-        self.positions, self.page_filter = [None], b''
+        self.positions, self.page_filter = [None], (b'', None)
         codecs = self.codecs.get(name, ('auto', 'auto'))
-        for widget in (self.filter, self.key_codec, self.value_codec):
+        widgets = (self.filter, self.value_filter, self.key_codec,
+                   self.value_codec)
+        for widget in widgets:
             widget.blockSignals(True)
         self.filter.clear()
+        self.value_filter.clear()
         self.key_codec.setCurrentText(codecs[0])
         self.value_codec.setCurrentText(codecs[1])
-        for widget in (self.filter, self.key_codec, self.value_codec):
+        for widget in widgets:
             widget.blockSignals(False)
         self.load_page()
 
@@ -781,10 +792,11 @@ class MainWindow(QMainWindow):
     def go_to_table(self, name):
         """Refresh and leave ``name`` selected."""
         self.table = name
-        self.positions, self.page_filter = [None], b''
-        self.filter.blockSignals(True)
-        self.filter.clear()
-        self.filter.blockSignals(False)
+        self.positions, self.page_filter = [None], (b'', None)
+        for edit in (self.filter, self.value_filter):
+            edit.blockSignals(True)
+            edit.clear()
+            edit.blockSignals(False)
         self.refresh()
 
     def ask_name(self, title, text):
@@ -841,19 +853,25 @@ class MainWindow(QMainWindow):
 
     def load_page(self, quiet=False):
         """Read the current page in a short transaction."""
-        request = (self.table, self.positions[-1], self.page_filter)
+        request = (self.table, self.positions[-1], *self.page_filter)
         limit = self.options.page_size
+        # A new request makes any earlier one pointless.
+        self.page_cancel.set()
+        cancel = self.page_cancel = threading.Event()
 
         def done(page):
             if request == (self.table, self.positions[-1],
-                           self.page_filter):
+                           *self.page_filter):
                 self.show_page(page)
 
         self.submit('Read records', lambda: self.manager.page(
-            *request, limit=limit), done, self.page_failed, quiet)
+            *request, limit=limit, cancel=cancel), done,
+            self.page_failed, quiet)
 
     def page_failed(self, error):
         """If another application dropped the table, refresh the list."""
+        if isinstance(error, core.CancelledError):
+            return True
         if isinstance(error, core.ManagerError):
             self.write_log(str(error))
             self.table, self.page = None, None
@@ -915,9 +933,16 @@ class MainWindow(QMainWindow):
         if self.page is not None:
             self.render_page()
             self.update_state()
+        prefix, contains = self.page_filter
+        codec = self.value_codec.currentText()
+        if contains and contains[1] != codec:
+            # The filter looks at the text shown, which has changed.
+            self.page_filter = prefix, (contains[0], codec)
+            self.positions = [None]
+            self.load_page()
 
     def apply_filter(self):
-        """Filter by key prefix."""
+        """Filter by key prefix and by text in the value."""
         if not self.is_open or self.page is None:
             return
         codec = self.key_codec.currentText()
@@ -933,8 +958,11 @@ class MainWindow(QMainWindow):
         except ValueError as exc:
             QMessageBox.warning(self, 'Filter', str(exc))
             return
-        if prefix != self.page_filter:
-            self.page_filter, self.positions = prefix, [None]
+        text = self.value_filter.text()
+        filters = prefix, ((text, self.value_codec.currentText()) if text
+                           else None)
+        if filters != self.page_filter:
+            self.page_filter, self.positions = filters, [None]
             self.load_page()
 
     def next_page(self):
@@ -1303,6 +1331,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):  # noqa: N802
         """Close the database before quitting."""
         self.cancel.set()
+        self.page_cancel.set()
         self.monitor.stop()
         self.worker.jobs.put(Job('Close', self.manager.close))
         self.worker.jobs.put(None)

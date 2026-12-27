@@ -112,6 +112,30 @@ def test_tables_and_pages(db):
     assert len(all_pages(db, 'people', prefix=b'p:0001')) == 10
 
 
+def test_page_value_filter(db):
+    """Values are filtered by their display text, across pages."""
+    expected = [record for record in snapshot(db)['people'][1]
+                if b'Person 11' in record[1]]
+    found = all_pages(db, 'people', contains=('Person 11', 'auto'), limit=7)
+    assert found == expected and len(found) == 111
+    # Exactly one full page: there must not be an empty one after it.
+    page = db.page('people', contains=('Person 11', 'auto'), limit=111)
+    assert len(page.records) == 111 and page.next_pos is None
+    assert not db.page('people', contains=('person 11', 'auto')).records
+    assert len(all_pages(db, 'people', prefix=b'p:0011',
+                         contains=('Person 11', 'auto'))) == 10
+    assert all_pages(db, 'tags', contains=('0699', 'utf-8'), limit=1) == [
+        (b'a', b'0699'), (b'b', b'0699')]
+    hexadecimal = b'n1199'.hex()
+    assert len(db.page('numbers', contains=(hexadecimal, 'hex')).records) == 1
+    db.save_record('people', b'accent', b'{"name": "\\u00f1u"}')
+    assert len(db.page('people', contains=('ñu', 'auto')).records) == 1
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(core.CancelledError):
+        db.page('people', contains=('nothing', 'auto'), cancel=cancel)
+
+
 def test_page_survives_deleted_position(db):
     """The next page works even if its first record disappears."""
     first = db.page('tags', limit=700)

@@ -14,8 +14,9 @@ is what makes many of the program's messages and limits understandable.
 1. Choose *File > Open folder…* and select the folder that contains
    `data.mdb`. If your database is a single file, use *Open file…*.
 2. Select a table on the left. Its records appear in the *Data* tab.
-3. Type the beginning of a key in the filter and press Enter to narrow the
-   list, or go to the *Query* tab to search by content.
+3. Type the beginning of a key, or a text contained in the value, in the
+   filters and press Enter to narrow the list. The *Query* tab allows more
+   complex searches.
 4. Before changing anything important, use *Backup…*. It can be done while
    other applications are working.
 
@@ -157,12 +158,23 @@ characters; hover for more, or open the record.
 No transaction stays open between pages. If another application adds or
 deletes records meanwhile, the next page reflects it.
 
-### Filter
+### Filters
 
-It shows the keys that start with a text. Press Enter to apply it; clearing it
-shows everything again. If the *Key* format is `hex`, type the prefix in
-hexadecimal. It does not apply to integer keys: use a query such as
-`key >= 100`.
+There are two, and a record must meet both. Press Enter to apply them; clearing
+one removes it.
+
+**Key prefix** shows the keys that start with a text. If the *Key* format is
+`hex`, type the prefix in hexadecimal. It does not apply to integer keys: use a
+query such as `key >= 100`.
+
+**Text in the value** shows the values that contain a text anywhere,
+distinguishing upper and lower case. It searches the text as shown with the
+chosen *Value* format, including the part that does not fit in the cell.
+
+The key filter is immediate. The value filter has to read the records one by
+one, up to the whole table if there are few matches; adding a key prefix
+narrows the search. Changing or clearing a filter interrupts a search in
+progress.
 
 ### Formats
 

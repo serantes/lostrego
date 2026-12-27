@@ -55,6 +55,40 @@ def settle(app, window, seconds=0.0):
         time.sleep(0.005)
 
 
+def test_value_filter(window):
+    """Filter by value, alone, with the key, and when superseded."""
+    app = QApplication.instance()
+
+    def keys():
+        settle(app, window)
+        return [key for key, _ in window.page.records]
+
+    window.value_filter.setText('Ana 2')
+    window.apply_filter()
+    assert keys() == [b'p:002', *(b'p:%03d' % n for n in range(20, 25))]
+    window.filter.setText('p:02')
+    window.apply_filter()
+    assert keys() == [b'p:%03d' % n for n in range(20, 25)]
+    window.filter.clear()
+    assert len(keys()) == 6
+    window.value_codec.setCurrentText('hex')
+    assert keys() == []
+    window.value_codec.setCurrentText('auto')
+    assert len(keys()) == 6
+    window.value_filter.setText('Ana')
+    window.apply_filter()
+    window.value_filter.clear()  # Replaces the search still queued.
+    assert len(keys()) == 10
+    assert window.page_filter == (b'', None)
+    window.value_filter.setText('Ana 2')
+    window.apply_filter()
+    settle(app, window)
+    window.select_table(None)
+    assert keys() == []
+    assert window.value_filter.text() == ''
+    assert not window.messages
+
+
 def test_window(window, tmp_path):
     """Paging, queries, editing, conflict, full database and backup."""
     app = QApplication.instance()

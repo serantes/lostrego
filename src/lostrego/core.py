@@ -621,8 +621,13 @@ class LmdbManager:
 
     # -- Records -----------------------------------------------------------
 
-    def page(self, name, start=None, prefix=b'', limit=DEFAULT_PAGE_SIZE):
+    def page(self, name, start=None, prefix=b'', contains=None,
+             limit=DEFAULT_PAGE_SIZE, cancel=None):
         """Read a page of records starting at ``start`` (inclusive).
+
+        ``contains`` is a ``(text, codec)`` pair: only values whose display
+        text with that codec contains the text are returned. It may read the
+        whole table, so setting the ``cancel`` event interrupts it.
 
         No transaction stays open between pages, so the ``start`` record is
         allowed to have disappeared in the meantime.
@@ -636,10 +641,16 @@ class LmdbManager:
             with txn.cursor(database) as cursor:
                 found = seek(cursor, start, flags['dupsort'])
                 while found:
+                    if cancel is not None and cancel.is_set():
+                        raise CancelledError('Read cancelled')
                     key, value = cursor.item()
                     if not key.startswith(prefix):
                         break
                     if name is None and is_subdb(self.env, txn, key, value):
+                        found = cursor.next()
+                        continue
+                    if contains and contains[0] not in display(decode(
+                            value, contains[1], flags['integerdup'])):
                         found = cursor.next()
                         continue
                     if len(records) >= limit or size > MAX_PAGE_BYTES:
