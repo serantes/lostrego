@@ -25,13 +25,17 @@ does and how LMDB works inside. It is also in *Help > Manual* (F1).
 
 ### Application menu (Linux)
 
-`install.sh` installs it for the current user, or under `--prefix`, with its
-icon and menu entry; `--uninstall` removes it. It uses the system `python3`,
-which must be able to import `PySide6` and `lmdb`.
+`install.sh` installs it for the current user, with its icon and menu entry. The
+program is in `~/.local/opt/lostrego`, in its own virtual environment, and the
+command in `~/.local/bin/lostrego`. It uses the `PySide6` and `lmdb` packages
+of the distribution; `pip` downloads the ones that are missing.
 
 ```
 ./install.sh
 ```
+
+To update, run it again. `--uninstall` removes it and `--prefix` changes
+`~/.local` for another folder.
 
 ## Limitations
 

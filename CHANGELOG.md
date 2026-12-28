@@ -4,6 +4,8 @@
 
 - The settings are stored in `~/.config/iserantes/lostrego/`. To keep the
   existing ones, move `~/.config/lostrego/Lostrego.conf` there.
+- `install.sh` installs the program in `~/.local/opt/lostrego`, in its own
+  virtual environment, and removes the copy in `~/.local/share/lostrego`.
 
 ## 0.2.0
 
