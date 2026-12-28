@@ -9,7 +9,7 @@
 %define pythons python3
 
 Name:           lostrego
-Version:        0.1.0
+Version:        0.2.0
 Release:        1
 Summary:        Graphical manager for LMDB databases
 License:        GPL-3.0-or-later
@@ -82,5 +82,11 @@ python3 -m pytest -p no:cacheprovider -o pythonpath=
 %{_datadir}/icons/hicolor/scalable/apps/lostrego.svg
 
 %changelog
+* Mon Dec 28 2026 Ignacio Serantes <kde@aynoa.es> - 0.2.0
+- Filter the Data tab by a text contained in the value.
+- Show JSON values indented, read-only, in the record form.
+- Show the fields of a row in a query result.
+- List the last queries run, to use them again or remove them.
+
 * Sun Dec 27 2026 Ignacio Serantes <kde@aynoa.es> - 0.1.0
 - Initial release.

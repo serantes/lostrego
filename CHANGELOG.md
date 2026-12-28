@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 - The *Data* tab can also be filtered by a text contained in the value.
 - The record form can show the value as indented JSON, read-only, with the
