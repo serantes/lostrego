@@ -47,7 +47,7 @@ from PySide6.QtWidgets import (
 
 from . import __version__, core
 from . import query as query_language
-from .constants import APP_NAME, MIB, ORGANIZATION
+from .constants import APP_NAME, MIB, ORGANIZATION, SETTINGS_NAME
 from .dialogs import (
     CreateDialog,
     RecordDialog,
@@ -99,7 +99,7 @@ class MainWindow(QMainWindow):
     def __init__(self, options):
         super().__init__()
         self.options = options
-        self.settings = QSettings(ORGANIZATION, APP_NAME)
+        self.settings = QSettings(ORGANIZATION, SETTINGS_NAME)
         # Only the worker thread uses the manager.
         self.manager = core.LmdbManager()
         self.worker = Worker(self)

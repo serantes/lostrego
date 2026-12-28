@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- The settings are stored in `~/.config/iserantes/lostrego/`. To keep the
+  existing ones, move `~/.config/lostrego/Lostrego.conf` there.
+
 ## 0.2.0
 
 - The *Data* tab can also be filtered by a text contained in the value.

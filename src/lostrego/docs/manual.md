@@ -545,9 +545,12 @@ buttons only work while their tab is visible.
 
 ### Where they are stored
 
-On Linux, in `~/.config/lostrego/Lostrego.conf`: the history, the last
-queries, the shortcuts you have changed and the last backup folder. Nothing is stored in your
-databases.
+On Linux, in `~/.config/iserantes/lostrego/Lostrego.conf`: the history, the
+last queries, the shortcuts you have changed and the last backup folder.
+Nothing is stored in your databases.
+
+Versions up to 0.2.0 used `~/.config/lostrego/Lostrego.conf`. To keep those
+settings, move the file to the new folder.
 
 ## Troubleshooting
 
