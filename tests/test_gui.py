@@ -8,12 +8,17 @@ import pytest
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtGui import QKeySequence
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QLineEdit, QMessageBox
 
-from lostrego import __version__, core
+from lostrego import __version__, core, main_window
 from lostrego.app import parse_args
 from lostrego.constants import ICON_PATH, MIB
-from lostrego.dialogs import RecordDialog, SettingsDialog, ShortcutsDialog
+from lostrego.dialogs import (
+    RecordDialog,
+    RowDialog,
+    SettingsDialog,
+    ShortcutsDialog,
+)
 from lostrego.main_window import MainWindow
 
 
@@ -39,6 +44,7 @@ def window_fixture(tmp_path, monkeypatch):
     window.settings = QSettings(str(tmp_path / 'conf.ini'),
                                     QSettings.Format.IniFormat)
     window.apply_shortcuts()
+    window.fill_queries()
     window.messages = messages
     window.show()
     window.open_database(str(tmp_path / 'db'))
@@ -304,6 +310,139 @@ def test_record_dialog():
     assert 'json' in dialog.problem()
     dialog.value_edit.setPlainText('[1]')
     assert dialog.values() == (b'\x00\x00\x00\x07', b'[1]')
+    assert app is not None
+
+
+def test_record_dialog_formatted_json():
+    """Formatted JSON is only for viewing and is never saved."""
+    app = QApplication.instance() or QApplication([])
+    flags = dict.fromkeys(core.TABLE_FLAGS, False)
+    record = (b'k', b'{"a":  [1], "b": "\\u00f1"}')
+    dialog = RecordDialog(('auto', 'auto'), flags, record)
+    combo = dialog.combos['value']
+    assert combo.itemText(combo.findText('json') + 1) == 'json formatted'
+    assert dialog.combos['key'].findText('json formatted') == -1
+    combo.setCurrentText('json formatted')
+    assert dialog.value_edit.isReadOnly()
+    assert dialog.value_edit.toPlainText() == (
+        '{\n  "a": [\n    1\n  ],\n  "b": "ñ"\n}')
+    assert dialog.problem() is None and dialog.values() == record
+    combo.setCurrentText('json')
+    assert not dialog.value_edit.isReadOnly()
+    assert dialog.value_edit.toPlainText().encode() == record[1]
+    dialog.value_edit.setPlainText('{"a":2}')
+    combo.setCurrentText('json formatted')
+    assert dialog.values() == (b'k', b'{"a":2}')
+    combo.setCurrentText('hex')
+    assert dialog.value_edit.toPlainText() == b'{"a":2}'.hex()
+    combo.setCurrentText('json')
+    dialog.value_edit.setPlainText('{bad')
+    combo.setCurrentText('json formatted')
+    assert dialog.value_edit.toPlainText() == '{bad'
+    assert 'json' in dialog.problem()
+    assert app is not None
+
+
+def test_view_query_row(window, monkeypatch):
+    """The viewer shows the fields of the result, read-only."""
+    app = QApplication.instance()
+    shown = []
+    monkeypatch.setattr(RowDialog, 'exec',
+                        lambda dialog: shown.append(dialog))
+
+    def view(text, row=0):
+        window.query_edit.setPlainText(text)
+        window.run_query()
+        settle(app, window)
+        assert not window.view_button.isEnabled()
+        window.query_view.selectRow(row)
+        window.view_button.click()
+        assert all(edit.isReadOnly() for edit in shown[-1].edits)
+        return shown[-1]
+
+    window.tabs.setCurrentIndex(1)
+    dialog = view('SELECT value.name, size FROM people '
+                  'ORDER BY key DESC LIMIT 3 OFFSET 1', 1)
+    assert [edit.text() for edit in dialog.edits] == ['Ana 22', '18']
+    assert dialog.combos == [None, None]
+    window.query_view.doubleClicked.emit(window.query_model.index(1, 0))
+    assert len(shown) == 2
+    dialog = view('SELECT key, value FROM people LIMIT 1')
+    assert dialog.edits[0].text() == 'p:000'
+    combo, edit = dialog.combos[1], dialog.edits[1]
+    assert edit.toPlainText() == '{"name": "Ana 0"}'
+    combo.setCurrentText('json formatted')
+    assert edit.toPlainText() == '{\n  "name": "Ana 0"\n}'
+    assert edit.isReadOnly()
+    combo.setCurrentText('json')
+    assert edit.toPlainText() == '{"name": "Ana 0"}'
+    assert view('SELECT COUNT(*) FROM people').edits[0].text() == '25'
+    window.reset()
+    assert not window.view_button.isEnabled()
+
+
+def test_query_history(window, monkeypatch):
+    """The last queries are kept in order, reused and removed."""
+    app = QApplication.instance()
+    monkeypatch.setattr(main_window, 'MAX_RECENT_QUERIES', 3)
+    window.tabs.setCurrentIndex(1)
+    view = window.query_list
+
+    def run(text):
+        window.query_edit.setPlainText(text)
+        window.run_query()
+        settle(app, window)
+
+    def click(row, modifier=Qt.KeyboardModifier.NoModifier):
+        QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, modifier,
+                         view.visualItemRect(view.item(row)).center())
+
+    first, *others = [f'SELECT key,\n  size FROM people LIMIT {n}'
+                      for n in range(1, 5)]
+    run(first)
+    assert window.recent_queries() == [first]
+    for text in others:
+        run(text)
+    assert window.recent_queries() == others[::-1]  # The oldest has left.
+    run('SELECT nothing')
+    assert window.recent_queries() == others[::-1]
+    run(others[1])
+    expected = [others[1], others[2], others[0]]
+    assert window.recent_queries() == expected
+    assert view.item(0).text() == 'SELECT key, size FROM people LIMIT 3'
+
+    window.query_edit.setPlainText('draft')
+    click(2)
+    assert window.query_edit.toPlainText() == others[0]
+    assert window.recent_queries() == expected  # Not run yet.
+    window.query_edit.undo()
+    assert window.query_edit.toPlainText() == 'draft'
+    click(1, Qt.KeyboardModifier.ControlModifier)
+    assert window.query_edit.toPlainText() == 'draft'
+    window.forget_button.click()
+    assert window.recent_queries() == [others[1]]
+    assert not window.forget_button.isEnabled()
+    click(0)
+    view.setFocus()
+    QTest.keyClick(view, Qt.Key.Key_Delete)
+    assert window.recent_queries() == [] and view.count() == 0
+    # What is stored survives, line breaks and commas included.
+    run(first)
+    window.settings.sync()
+    stored = QSettings(window.settings.fileName(),
+                       QSettings.Format.IniFormat)
+    assert stored.value('queries') in (first, [first])
+
+
+def test_row_dialog_fields():
+    """Every type of value is shown, whole."""
+    app = QApplication.instance() or QApplication([])
+    dialog = RowDialog(['a', 'a', 'b', 'c', 'd'],
+                       [None, b'\x00\xff', 'x' * 5000, 'l1\nl2', '{bad'])
+    assert [edit.text() if isinstance(edit, QLineEdit)
+            else edit.toPlainText() for edit in dialog.edits] == [
+        'null', '0x00ff', 'x' * 5000, 'l1\nl2', '{bad']
+    assert dialog.combos == [None] * 5
     assert app is not None
 
 

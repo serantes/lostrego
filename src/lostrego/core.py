@@ -163,6 +163,15 @@ def to_text(raw, codec):
     return raw.decode('utf-8')
 
 
+def format_json(raw):
+    """Indented JSON, only for display (raises ``ValueError``)."""
+    try:
+        return json.dumps(json.loads(raw.decode('utf-8')), indent=2,
+                          ensure_ascii=False)
+    except RecursionError as exc:
+        raise ValueError('The JSON is nested too deeply') from exc
+
+
 def display(value):
     """Display text for an already decoded value."""
     if isinstance(value, str):

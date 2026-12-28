@@ -8,19 +8,24 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QKeySequenceEdit,
     QLineEdit,
     QMessageBox,
     QPlainTextEdit,
     QRadioButton,
+    QScrollArea,
     QSpinBox,
     QVBoxLayout,
+    QWidget,
 )
 
 from . import core
 from .constants import MIB
-from .widgets import make_button, make_codec_combo
+from .widgets import JSON_FORMATTED, make_button, make_codec_combo
+
+MAX_LINE_CHARS = 80  # Longer texts get a multi-line field.
 
 
 class FormDialog(QDialog):
@@ -197,6 +202,8 @@ class RecordDialog(FormDialog):
                          parent)
         self.resize(680, 460)
         self.record = record
+        # Text of the value while its formatted JSON is shown instead.
+        self.typed = None
         fixed = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
         self.key_edit, self.value_edit = QLineEdit(), QPlainTextEdit()
         self.key_edit.setFont(fixed)
@@ -217,7 +224,8 @@ class RecordDialog(FormDialog):
             elif codec == 'auto':
                 codec = (f'u64-{core.NATIVE_SUFFIX}' if flags[flag]
                          else 'utf-8')
-            self.combos[part] = make_codec_combo(codec, include_auto=False)
+            self.combos[part] = make_codec_combo(
+                codec, include_auto=False, formatted=part == 'value')
             self.current[part] = codec
             self.combos[part].currentTextChanged.connect(
                 lambda codec, part=part: self.change_codec(part, codec))
@@ -233,8 +241,10 @@ class RecordDialog(FormDialog):
 
     def text(self, part):
         """Typed text."""
-        return (self.key_edit.text() if part == 'key'
-                else self.value_edit.toPlainText())
+        if part == 'key':
+            return self.key_edit.text()
+        return (self.value_edit.toPlainText() if self.typed is None
+                else self.typed)
 
     def set_text(self, part, text):
         """Change the text."""
@@ -245,12 +255,24 @@ class RecordDialog(FormDialog):
 
     def change_codec(self, part, codec):
         """Convert the typed text to the new format, if possible."""
+        if part == 'value' and self.typed is not None:
+            self.set_text(part, self.typed)
+            self.typed = None
+            self.value_edit.setReadOnly(False)
+        formatted = codec == JSON_FORMATTED
+        if formatted:
+            # The current codec does not change: it is that of this text,
+            # which is what gets saved.
+            self.typed = self.text(part)
+            self.value_edit.setReadOnly(True)
         try:
             raw = core.encode(self.text(part), self.current[part])
-            self.set_text(part, core.to_text(raw, codec))
+            self.set_text(part, core.format_json(raw) if formatted
+                          else core.to_text(raw, codec))
         except ValueError:
             pass  # Keep the text; it is validated on OK.
-        self.current[part] = codec
+        if not formatted:
+            self.current[part] = codec
 
     def encoded(self, part):
         """Bytes of the field; the original ones if left untouched."""
@@ -282,6 +304,56 @@ class RecordDialog(FormDialog):
     def values(self):
         """Key and value as bytes."""
         return self.encoded('key'), self.encoded('value')
+
+
+class RowDialog(QDialog):
+    """Read-only view of the fields in a row of a query result."""
+
+    def __init__(self, columns, row, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle('View row')
+        self.resize(680, 460)
+        self.edits, self.combos = [], []
+        content = QWidget()
+        form = QFormLayout(content)
+        form.setFieldGrowthPolicy(
+            QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        for name, value in zip(columns, row):
+            self.add_field(form, name, core.display(value))
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.Shape.NoFrame)
+        area.setWidget(content)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addWidget(area)
+        layout.addWidget(buttons)
+
+    def add_field(self, form, name, text):
+        """Add a field; if it is a JSON document, with its formats."""
+        raw = text.encode('utf-8', 'replace')
+        combo = None
+        if core.resolve_codec(raw, 'auto') == 'json':
+            combo = QComboBox()
+            combo.addItems(['json', JSON_FORMATTED])
+            form.addRow(f'{name} format', combo)
+        if combo or len(text) > MAX_LINE_CHARS or not text.isprintable():
+            edit = QPlainTextEdit(text)
+        else:
+            edit = QLineEdit(text)
+            edit.setCursorPosition(0)
+        edit.setReadOnly(True)
+        edit.setFont(QFontDatabase.systemFont(
+            QFontDatabase.SystemFont.FixedFont))
+        if combo:
+            combo.currentTextChanged.connect(
+                lambda codec: edit.setPlainText(
+                    core.format_json(raw) if codec == JSON_FORMATTED
+                    else text))
+        form.addRow(name, edit)
+        self.edits.append(edit)
+        self.combos.append(combo)
 
 
 class RestoreDialog(FormDialog):

@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
 from . import core
 
 MAX_CELL_CHARS = 300
+JSON_FORMATTED = 'json formatted'  # Only to view, so it is not a codec.
 
 
 def format_size(size):
@@ -79,11 +80,13 @@ def make_grid(model):
     return view
 
 
-def make_codec_combo(current='auto', include_auto=True):
+def make_codec_combo(current='auto', include_auto=True, formatted=False):
     """Codec drop-down."""
     combo = QComboBox()
     combo.addItems([codec for codec in core.CODECS
                     if include_auto or codec != 'auto'])
+    if formatted:
+        combo.insertItem(combo.findText('json') + 1, JSON_FORMATTED)
     combo.setCurrentText(current)
     return combo
 

@@ -210,6 +210,12 @@ the key and another for the value. Changing the format converts what is
 already typed, if possible. On accepting, both are checked against their
 format. If you do not touch a field, its exact bytes are kept.
 
+For the value there is also `json formatted`, after `json`, which shows the
+document indented. It is only for viewing: the value cannot be edited while it
+is chosen, and accepting saves the value as it was, not the indented text. To
+edit, choose another format. If the value is not valid JSON, it is shown
+unchanged.
+
 *Delete* removes the selected records after asking; several can be selected
 with Ctrl or Shift.
 
@@ -237,6 +243,19 @@ long one. *Help* shows a summary of the syntax.
 
 A query sees a snapshot of the database: changes committed while it runs do
 not affect it.
+
+### Last queries
+
+The list to the right of the editor keeps the last 50 queries run, the most
+recent first. When it is full, the oldest one leaves. Running a query that is
+already in the list moves it to the top, and those with syntax errors are not
+kept.
+
+Click a query, or press Enter on it, to put it in the editor; it does not run
+until you ask for it. Ctrl+Z in the editor brings back what was there. *Remove
+from list*, or the Del key, removes the selected ones; several can be selected
+with Ctrl or Shift. The list is the same for every database and is kept when
+you quit.
 
 ### Syntax
 
@@ -351,6 +370,11 @@ SELECT key FROM sessions WHERE value MATCHES '^(tmp|old)-[0-9]+'
 Under the query you will see how many rows there are, how many records had to
 be read and how long it took. Without `LIMIT`, at most 1000 rows are shown and
 a message says if there are more.
+
+*View…* (or a double click) shows the fields of the selected row, complete and
+one below another. It is always read-only: to modify a record, use the *Data*
+tab. Fields that are JSON documents can be shown as `json` or, indented, as
+`json formatted`.
 
 *Export…* saves the result shown. As CSV, the values are written as you see
 them; as JSON, numbers, lists and documents keep their type.
@@ -521,8 +545,8 @@ buttons only work while their tab is visible.
 
 ### Where they are stored
 
-On Linux, in `~/.config/lostrego/Lostrego.conf`: the history, the shortcuts
-you have changed and the last backup folder. Nothing is stored in your
+On Linux, in `~/.config/lostrego/Lostrego.conf`: the history, the last
+queries, the shortcuts you have changed and the last backup folder. Nothing is stored in your
 databases.
 
 ## Troubleshooting

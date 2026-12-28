@@ -14,7 +14,7 @@ from pathlib import Path
 
 import lmdb
 from PySide6.QtCore import QSettings, Qt, QTimer
-from PySide6.QtGui import QAction, QFontDatabase, QKeySequence
+from PySide6.QtGui import QAction, QFontDatabase, QKeySequence, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -26,6 +26,8 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -50,6 +52,7 @@ from .dialogs import (
     CreateDialog,
     RecordDialog,
     RestoreDialog,
+    RowDialog,
     SettingsDialog,
     ShortcutsDialog,
     TableDialog,
@@ -66,6 +69,7 @@ from .worker import Job, Worker
 
 WINDOW_TITLE = f'{APP_NAME} {__version__}'
 DEFAULT_HISTORY_SIZE = 15
+MAX_RECENT_QUERIES = 50
 SLOW_JOB_SECONDS = 1.0
 
 QUERY_HELP = '''<p><b>Syntax</b></p>
@@ -308,7 +312,12 @@ class MainWindow(QMainWindow):
         self.query_edit.setPlaceholderText(
             "SELECT key, value.name FROM people WHERE key PREFIX 'p:' "
             'LIMIT 50')
-        splitter.addWidget(self.query_edit)
+        upper = QSplitter(Qt.Orientation.Horizontal)
+        upper.addWidget(self.query_edit)
+        upper.addWidget(self.build_query_history())
+        upper.setStretchFactor(0, 1)
+        upper.setSizes([620, 280])
+        splitter.addWidget(upper)
 
         lower = QWidget()
         lower_layout = QVBoxLayout(lower)
@@ -316,21 +325,58 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout()
         self.run_button = make_button('Run', self.run_query)
         self.cancel_button = make_button('Cancel', self.cancel.set)
+        self.view_button = make_button('View…', self.view_row,
+                                       'Shows the fields of the row')
         self.export_button = make_button('Export…', self.export_result)
         self.help_button = make_button('Help', self.show_help)
         self.query_label = QLabel()
         self.query_label.setWordWrap(True)
         for button in (self.run_button, self.cancel_button,
-                       self.export_button, self.help_button):
+                       self.view_button, self.export_button,
+                       self.help_button):
             row.addWidget(button)
         row.addWidget(self.query_label, 1)
         lower_layout.addLayout(row)
         self.query_model = GridModel(self)
-        lower_layout.addWidget(make_grid(self.query_model))
+        self.query_view = make_grid(self.query_model)
+        self.query_view.doubleClicked.connect(lambda _: self.view_row())
+        self.query_view.selectionModel().selectionChanged.connect(
+            lambda *_: self.update_state())
+        lower_layout.addWidget(self.query_view)
         splitter.addWidget(lower)
-        splitter.setSizes([140, 460])
+        splitter.setSizes([180, 420])
         layout.addWidget(splitter)
         return tab
+
+    def build_query_history(self):
+        """List of the last queries run, next to the editor."""
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.query_list = QListWidget()
+        self.query_list.setAlternatingRowColors(True)
+        self.query_list.setSelectionMode(
+            QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.query_list.itemClicked.connect(self.use_query)
+        self.query_list.itemActivated.connect(self.use_query)
+        self.forget_button = make_button(
+            'Remove from list', self.forget_queries,
+            'Removes the selected queries (Del)')
+        action = QAction('Remove from list', self.query_list)
+        action.setShortcut(QKeySequence(Qt.Key.Key_Delete))
+        action.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
+        action.triggered.connect(lambda _=False: self.forget_queries())
+        self.query_list.addAction(action)
+        self.query_list.setContextMenuPolicy(
+            Qt.ContextMenuPolicy.ActionsContextMenu)
+        self.query_list.itemSelectionChanged.connect(
+            lambda: self.forget_button.setEnabled(
+                bool(self.query_list.selectedItems())))
+        layout.addWidget(QLabel('Last queries'))
+        layout.addWidget(self.query_list)
+        layout.addWidget(self.forget_button)
+        self.fill_queries()
+        return panel
 
     def build_maintenance_tab(self):
         """Maintenance tab."""
@@ -394,6 +440,7 @@ class MainWindow(QMainWindow):
         for name, text, button, keys in (
                 ('run', 'Run query', self.run_button, ['F9', 'Ctrl+Return']),
                 ('cancel', 'Cancel query', self.cancel_button, []),
+                ('view', 'View row…', self.view_button, []),
                 ('export', 'Export result…', self.export_button, []),
                 ('add', 'Add record…', self.add_button, []),
                 ('edit', 'Edit record…', self.edit_button, []),
@@ -558,6 +605,9 @@ class MainWindow(QMainWindow):
         self.run_button.setEnabled(ready)
         self.cancel_button.setEnabled(
             any(job.title == 'Query' for job in self.pending))
+        self.view_button.setEnabled(
+            bool(self.result)
+            and len(self.query_view.selectionModel().selectedRows()) == 1)
         self.export_button.setEnabled(bool(self.result
                                            and self.result.rows))
         for name, button in self.maintenance_buttons.items():
@@ -1061,6 +1111,49 @@ class MainWindow(QMainWindow):
         self.tabs.setCurrentIndex(1)
         self.run_query()
 
+    def recent_queries(self):
+        """Last queries run, the most recent first."""
+        value = self.settings.value('queries', [])
+        return [value] if isinstance(value, str) else list(value or [])
+
+    def fill_queries(self):
+        """Show the last queries."""
+        self.query_list.clear()
+        for text in self.recent_queries():
+            item = QListWidgetItem(' '.join(text.split()))
+            item.setToolTip(text)
+            item.setData(Qt.ItemDataRole.UserRole, text)
+            self.query_list.addItem(item)
+        self.forget_button.setEnabled(False)
+
+    def remember_query(self, text):
+        """Put a query first; when the queue is full the oldest leaves."""
+        text = text.strip()
+        queries = [text] + [query for query in self.recent_queries()
+                            if query != text]
+        self.settings.setValue('queries', queries[:MAX_RECENT_QUERIES])
+        self.fill_queries()
+
+    def use_query(self, item):
+        """Put a query from the list in the editor, without running it."""
+        if len(self.query_list.selectedItems()) > 1:
+            return  # Selecting several, to remove them.
+        text = item.data(Qt.ItemDataRole.UserRole)
+        if text != self.query_edit.toPlainText():
+            # Unlike setPlainText, this can be undone.
+            cursor = self.query_edit.textCursor()
+            cursor.select(QTextCursor.SelectionType.Document)
+            cursor.insertText(text)
+
+    def forget_queries(self):
+        """Remove the selected queries from the list."""
+        removed = {item.data(Qt.ItemDataRole.UserRole)
+                   for item in self.query_list.selectedItems()}
+        self.settings.setValue('queries', [
+            query for query in self.recent_queries()
+            if query not in removed])
+        self.fill_queries()
+
     def run_query(self):
         """Run the typed query."""
         try:
@@ -1068,6 +1161,7 @@ class MainWindow(QMainWindow):
         except query_language.QueryError as exc:
             self.query_label.setText(str(exc))
             return
+        self.remember_query(self.query_edit.toPlainText())
         codecs = self.codecs.get(query.table, ('auto', 'auto'))
         self.cancel.clear()
         self.query_label.setText('Running…')
@@ -1105,6 +1199,13 @@ class MainWindow(QMainWindow):
         if result.truncated:
             text += ' · there are more; add LIMIT to see them'
         self.query_label.setText(text)
+
+    def view_row(self):
+        """Show the fields of the selected row, without editing them."""
+        if not self.view_button.isEnabled():
+            return
+        row = self.query_view.selectionModel().selectedRows()[0].row()
+        RowDialog(self.result.columns, self.result.rows[row], self).exec()
 
     def confirm_delete(self, query, codecs, count):
         """Confirm a DELETE showing the number of affected records."""

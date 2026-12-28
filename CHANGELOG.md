@@ -3,6 +3,11 @@
 ## Unreleased
 
 - The *Data* tab can also be filtered by a text contained in the value.
+- The record form can show the value as indented JSON, read-only, with the
+  `json formatted` format.
+- *View…*, or a double click, shows the fields of a row in a query result,
+  read-only.
+- The *Query* tab lists the last queries run, to use them again or remove them.
 
 ## 0.1.0
 
