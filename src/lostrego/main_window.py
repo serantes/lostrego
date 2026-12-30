@@ -373,7 +373,7 @@ class MainWindow(QMainWindow):
     def build_query_history(self):
         """List of the last queries run, next to the editor."""
         panel = QWidget()
-        layout = QVBoxLayout(panel)
+        layout = QHBoxLayout(panel)
         self.query_list = QListWidget()
         self.query_list.setAlternatingRowColors(True)
         self.query_list.setSelectionMode(
@@ -388,17 +388,17 @@ class MainWindow(QMainWindow):
         self.forget_all_button = make_icon_button(
             'edit-clear-history', icons.SP_TrashIcon,
             'Remove all the queries from the list', self.forget_all)
-        row = QHBoxLayout()
-        row.addStretch()
-        row.addWidget(self.forget_button)
-        row.addWidget(self.forget_all_button)
+        column = QVBoxLayout()
+        column.addWidget(self.forget_button)
+        column.addWidget(self.forget_all_button)
+        column.addStretch()
         self.add_list_action(self.query_list, 'Remove from list',
                              self.forget_queries, Qt.Key.Key_Delete)
         self.query_list.itemSelectionChanged.connect(
             lambda: self.forget_button.setEnabled(
                 bool(self.query_list.selectedItems())))
         layout.addWidget(self.query_list)
-        layout.addLayout(row)
+        layout.addLayout(column)
         self.fill_queries()
         return panel
 

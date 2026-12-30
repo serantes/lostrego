@@ -275,7 +275,7 @@ kept.
 
 Click a query, or press Enter on it, to put it in the editor; it does not run
 until you ask for it. Ctrl+Z in the editor brings back what was there. The
-first button under the list, or the Del key, removes the selected ones; several
+first button beside the list, or the Del key, removes the selected ones; several
 can be selected with Ctrl or Shift. The second one removes them all, after
 asking. The list is the same for every database and is kept when
 you quit.
