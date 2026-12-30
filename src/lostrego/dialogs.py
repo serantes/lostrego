@@ -31,6 +31,7 @@ from . import core, importing
 from .changes import shorten
 from .comparing import ADDED, CHANGED, REMOVED
 from .constants import MIB
+from .editor import QueryText
 from .formats import DOCUMENT_CODECS
 from .widgets import (
     JSON_FORMATTED,
@@ -592,9 +593,7 @@ class SavedQueryDialog(FormDialog):
         self.used = {name.casefold() for name in used}
         self.name = QLineEdit(name)
         self.name.selectAll()
-        self.query = TextEdit(text)
-        self.query.setFont(QFontDatabase.systemFont(
-            QFontDatabase.SystemFont.FixedFont))
+        self.query = QueryText(text)
         self.form.addRow('Name', self.name)
         self.form.addRow('Query', self.query)
 

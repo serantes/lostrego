@@ -30,6 +30,8 @@
   keys, and `COUNT(*)` without `WHERE` reads no records.
 - `ORDER BY key` with `LIMIT` only reads the records it needs, and queries do
   not copy the large values they do not use.
+- The queries are shown with colors for keywords, functions, fields, texts,
+  numbers and comments.
 - *Compare with a backup…*, in the *Database* menu, shows the records added,
   removed and changed since a backup or a dump.
 - *Go to key…* (Ctrl+G) and buttons for the first and last page in the *Data*

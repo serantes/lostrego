@@ -74,6 +74,7 @@ the application with a given database, and for the open test file.
 | `src/lostrego/query.py`, `expressions.py` | Query language |
 | `src/lostrego/changes.py` | `UPDATE` and `INSERT` queries |
 | `src/lostrego/formats.py` | Formats: numbers, dates, UUID, MessagePack, compression |
+| `src/lostrego/highlighting.py` | Colors of the queries |
 | `src/lostrego/importing.py` | Import of CSV and JSON files |
 | `src/lostrego/comparing.py` | Comparison with a backup |
 | `src/lostrego/completion.py`, `editor.py` | Suggestions while typing a query |

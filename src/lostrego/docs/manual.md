@@ -345,6 +345,16 @@ long one. *Help* shows a summary of the syntax.
 A query sees a snapshot of the database: changes committed while it runs do
 not affect it.
 
+### Colors
+
+Keywords, functions, fields, texts, numbers and comments have different colors,
+also when editing a saved query. They follow the light or dark theme.
+
+They help to find mistakes: a word that does not get the color of the keywords
+is not one, a quote or a comment that is not closed colors all that follows,
+and characters that queries do not have are underlined in red. The query is
+only checked as a whole on running it.
+
 ### Suggestions
 
 While you type, a list offers the names that fit where the cursor is:

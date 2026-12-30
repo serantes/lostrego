@@ -1,6 +1,6 @@
 """Query editor that suggests names while typing."""
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QFontDatabase, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -9,13 +9,31 @@ from PySide6.QtWidgets import (
 )
 
 from .completion import expects_table, find_context
+from .highlighting import QueryHighlighter
 from .widgets import TextEdit
 
 MAX_VISIBLE = 10
 MIN_LETTERS = 2  # Of a word, to suggest without being asked.
 
 
-class QueryEdit(TextEdit):
+class QueryText(TextEdit):
+    """Text editor for queries, with colors."""
+
+    def __init__(self, text='', parent=None):
+        super().__init__(text, parent)
+        self.highlighter = None
+        self.setFont(QFontDatabase.systemFont(
+            QFontDatabase.SystemFont.FixedFont))
+        self.highlighter = QueryHighlighter(self)
+
+    def changeEvent(self, event):  # noqa: N802
+        """Follow the changes between light and dark themes."""
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.PaletteChange and self.highlighter:
+            self.highlighter.update_colors(self.palette())
+
+
+class QueryEdit(QueryText):
     """Text editor with a list of suggestions under the cursor.
 
     The list never takes the focus, so typing goes on as usual while it is
@@ -30,12 +48,10 @@ class QueryEdit(TextEdit):
                 returns its suggestions.
             parent: Parent widget.
         """
-        super().__init__(parent)
+        super().__init__(parent=parent)
         self.provider = provider
         self.context = None
         self.asked = None  # Text, position and whether it was explicit.
-        self.setFont(QFontDatabase.systemFont(
-            QFontDatabase.SystemFont.FixedFont))
         self.popup = QListWidget(self)
         self.popup.hide()
         self.popup.setFocusPolicy(Qt.FocusPolicy.NoFocus)
