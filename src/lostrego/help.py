@@ -34,7 +34,7 @@ def about_text():
     return (f'<h3>{APP_NAME} {__version__}</h3>'
             '<p>Graphical manager for LMDB databases that other '
             'applications are using.</p>'
-            '<p><i>Lostrego</i> is Galician for "lightning", the L in '
+            '<p><i>Lóstrego</i> is Galician for "lightning", the L in '
             'LMDB.</p>'
             '<p>© 2026 Ignacio Serantes<br>'
             'License: GPL-3.0-or-later. This program comes with no '
