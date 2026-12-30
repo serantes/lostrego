@@ -147,6 +147,24 @@ def substring(value, start, size=None):
     return value[start:end]
 
 
+def split_part(value, separator, *positions):
+    """Chosen elements of a text, joined by the same separator.
+
+    Positions start at 1, or at the end if negative. The elements that do
+    not exist are empty.
+    """
+    value, separator = text(value), text(separator)
+    parts = value.split(separator) if separator else [value]
+    chosen = []
+    for position in positions:
+        index = int(number(position))
+        if not index:
+            raise ValueError('Positions start at 1')
+        index += len(parts) if index < 0 else -1
+        chosen.append(parts[index] if 0 <= index < len(parts) else '')
+    return separator.join(chosen)
+
+
 def round_number(value, digits=0):
     """Round halves away from zero, as SQL does."""
     value, digits = number(value), int(number(digits))
@@ -182,6 +200,8 @@ FUNCTIONS = {
     'replace': (3, 3, lambda a, b, c: text(a).replace(text(b), text(c))
                 if text(b) else text(a)),
     'round': (1, 2, round_number),
+    'split': (3, None, split_part),
+    'split_part': (3, None, split_part),  # Its name in PostgreSQL.
     'substr': (2, 3, substring),
     'trim': (1, 1, lambda a: text(a).strip()),
     'typeof': (1, 1, type_name),

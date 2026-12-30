@@ -430,6 +430,16 @@ def test_query_history(window, monkeypatch):
     view.setFocus()
     QTest.keyClick(view, Qt.Key.Key_Delete)
     assert window.recent_queries() == [] and view.count() == 0
+    assert not window.forget_all_button.isEnabled()
+    for text in others:
+        run(text)
+    monkeypatch.setattr(MainWindow, 'confirm', lambda *_: False)
+    window.forget_all_button.click()
+    assert view.count() == 3
+    monkeypatch.setattr(MainWindow, 'confirm', lambda *_: True)
+    window.forget_all_button.click()
+    assert window.recent_queries() == [] and view.count() == 0
+    assert not window.forget_all_button.isEnabled()
     # What is stored survives, line breaks and commas included.
     run(first)
     window.settings.sync()
@@ -558,8 +568,11 @@ def test_saved_queries(window, monkeypatch):
     answers.append(('Zeta, "ñ"', None))
     window.save_button.click()
     assert window.saved_queries() == {'Zeta, "ñ"': text}
-    answers.append(('alpha', 'SELECT * FROM people'))
-    window.new_saved_button.click()
+    answers.append(('alpha', None))
+    window.new_saved_button.click()  # Starts from the editor.
+    assert window.saved_queries()['alpha'] == text
+    answers.append((None, 'SELECT * FROM people'))
+    window.edit_saved_button.click()
     assert listed() == ['alpha', 'Zeta, "ñ"']
     assert edit.toPlainText() == text  # New… does not touch the editor.
 

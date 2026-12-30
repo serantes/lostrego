@@ -1,11 +1,13 @@
 """Table model and small widget helpers shared by the windows."""
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
     QPushButton,
     QTableView,
+    QToolButton,
 )
 
 from . import core
@@ -89,6 +91,17 @@ def make_codec_combo(current='auto', include_auto=True, formatted=False):
         combo.insertItem(combo.findText('json') + 1, JSON_FORMATTED)
     combo.setCurrentText(current)
     return combo
+
+
+def make_icon_button(name, fallback, text, slot):
+    """Button with only an icon, whose ``text`` is the tooltip."""
+    button = QToolButton()
+    button.setIcon(QIcon.fromTheme(
+        name, button.style().standardIcon(fallback)))
+    button.setToolTip(text)
+    button.setAccessibleName(text)
+    button.clicked.connect(lambda: slot())
+    return button
 
 
 def make_button(text, slot, tooltip=''):

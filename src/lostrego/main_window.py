@@ -66,6 +66,7 @@ from .widgets import (
     make_button,
     make_codec_combo,
     make_grid,
+    make_icon_button,
 )
 from .worker import Job, Worker
 
@@ -93,7 +94,7 @@ the hyphen.</p>
 <p><b>Aggregates:</b> COUNT(*) COUNT SUM AVG MIN MAX GROUP_CONCAT, also with
 DISTINCT</p>
 <p><b>Functions:</b> ABS COALESCE DATE DATETIME LENGTH LOWER NOW REPLACE ROUND
-SUBSTR TRIM TYPEOF UPPER, CAST(x AS INTEGER | REAL | TEXT),
+SPLIT SUBSTR TRIM TYPEOF UPPER, CAST(x AS INTEGER | REAL | TEXT),
 CASE WHEN condition THEN x ELSE y END</p>
 <p><b>Values:</b> 'text', 12, 1.5, true, false, null, X'00ff'</p>
 <p><b>Comments:</b> -- to the end of the line, /* block */</p>
@@ -379,16 +380,25 @@ class MainWindow(QMainWindow):
             QAbstractItemView.SelectionMode.ExtendedSelection)
         self.query_list.itemClicked.connect(self.use_query)
         self.query_list.itemActivated.connect(self.use_query)
-        self.forget_button = make_button(
-            'Remove from list', self.forget_queries,
-            'Removes the selected queries (Del)')
+        icons = QStyle.StandardPixmap
+        self.forget_button = make_icon_button(
+            'edit-delete', icons.SP_DialogCloseButton,
+            'Remove the selected queries from the list (Del)',
+            self.forget_queries)
+        self.forget_all_button = make_icon_button(
+            'edit-clear-history', icons.SP_TrashIcon,
+            'Remove all the queries from the list', self.forget_all)
+        row = QHBoxLayout()
+        row.addStretch()
+        row.addWidget(self.forget_button)
+        row.addWidget(self.forget_all_button)
         self.add_list_action(self.query_list, 'Remove from list',
                              self.forget_queries, Qt.Key.Key_Delete)
         self.query_list.itemSelectionChanged.connect(
             lambda: self.forget_button.setEnabled(
                 bool(self.query_list.selectedItems())))
         layout.addWidget(self.query_list)
-        layout.addWidget(self.forget_button)
+        layout.addLayout(row)
         self.fill_queries()
         return panel
 
@@ -412,7 +422,8 @@ class MainWindow(QMainWindow):
         self.saved_list.itemActivated.connect(self.use_saved)
         row = QHBoxLayout()
         self.new_saved_button = make_button(
-            'New…', self.new_saved, 'Writes and saves another query')
+            'New…', self.new_saved,
+            'Saves another query, starting from the one in the editor')
         self.edit_saved_button = make_button(
             'Edit…', self.edit_saved,
             'Changes the name and the text of the query (F2)')
@@ -1188,6 +1199,7 @@ class MainWindow(QMainWindow):
             item.setData(Qt.ItemDataRole.UserRole, text)
             self.query_list.addItem(item)
         self.forget_button.setEnabled(False)
+        self.forget_all_button.setEnabled(self.query_list.count() > 0)
 
     def remember_query(self, text):
         """Put a query first; when the queue is full the oldest leaves."""
@@ -1220,6 +1232,13 @@ class MainWindow(QMainWindow):
             query for query in self.recent_queries()
             if query not in removed])
         self.fill_queries()
+
+    def forget_all(self):
+        """Remove every query from the list; the saved ones are kept."""
+        if self.confirm('Last queries', 'Remove all the queries from the '
+                        'list? The saved ones are kept.'):
+            self.settings.setValue('queries', [])
+            self.fill_queries()
 
     def saved_queries(self):
         """Queries saved by the user: text of each name."""
@@ -1278,10 +1297,11 @@ class MainWindow(QMainWindow):
         self.store_saved(queries | {name: text}, name)
 
     def new_saved(self):
-        """Write and save a query, apart from the editor."""
+        """Save another query, starting from the one in the editor."""
         queries = self.saved_queries()
-        dialog = SavedQueryDialog('New saved query', used=queries,
-                                  parent=self)
+        dialog = SavedQueryDialog(
+            'New saved query', text=self.query_edit.toPlainText(),
+            used=queries, parent=self)
         if dialog.exec():
             name, text = dialog.values()
             self.store_saved(queries | {name: text}, name)

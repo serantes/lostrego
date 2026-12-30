@@ -274,9 +274,10 @@ already in the list moves it to the top, and those with syntax errors are not
 kept.
 
 Click a query, or press Enter on it, to put it in the editor; it does not run
-until you ask for it. Ctrl+Z in the editor brings back what was there. *Remove
-from list*, or the Del key, removes the selected ones; several can be selected
-with Ctrl or Shift. The list is the same for every database and is kept when
+until you ask for it. Ctrl+Z in the editor brings back what was there. The
+first button under the list, or the Del key, removes the selected ones; several
+can be selected with Ctrl or Shift. The second one removes them all, after
+asking. The list is the same for every database and is kept when
 you quit.
 
 ### Saved queries
@@ -288,7 +289,8 @@ the list by themselves.
 - *Save…*, under the editor, or **Ctrl+S** saves the query in the editor. If
   it came from a saved query, that name is proposed; using an existing name
   replaces its query, after asking.
-- *New…* writes one without touching the editor.
+- *New…* saves another one. The form starts with the query in the editor, which
+  does not change.
 - *Edit…*, or F2, changes the name and the text of the selected one.
 - *Delete*, or the Del key, deletes it, after asking.
 
@@ -409,6 +411,7 @@ is only an integer if it is exact.
 | `LOWER(x)`, `UPPER(x)` | In lower or upper case |
 | `TRIM(x)` | Without spaces at the ends |
 | `SUBSTR(x, start, length)` | Part of a text. The first character is 1; a negative start counts from the end; the length is optional |
+| `SPLIT(x, ',', 1, 3, …)` | Divides a text by a separator and takes one or more elements, joined by the same separator |
 | `REPLACE(x, 'a', 'b')` | With every `a` replaced by `b` |
 | `LENGTH(x)` | Characters of a text, elements of a list or document |
 | `ABS(x)`, `ROUND(x, digits)` | Absolute value, and rounded; the digits are optional |
@@ -418,6 +421,15 @@ is only an integer if it is exact.
 | `DATE(x)`, `DATETIME(x)` | UTC date, or date and time, of a Unix time in seconds; if it is in milliseconds, divide it by 1000 |
 | `NOW()` | Current Unix time in seconds |
 | `CASE WHEN condition THEN a ELSE b END` | One value or another; `WHEN` can be repeated and `ELSE` is optional |
+
+In `SPLIT`, the first element is 1 and a negative position counts from the end.
+An element that does not exist is empty: with `'a-b'`, `SPLIT(x, '-', 5)` is an
+empty text and `SPLIT(x, '-', 1, 5)` is `a-`. `SPLIT_PART`, the PostgreSQL name,
+is the same function.
+
+```sql
+SELECT SPLIT(key, ':', 1) AS type, SPLIT(key, ':', 2, 3) AS id FROM sessions
+```
 
 If an operand is null, or does not suit the function, the result is null.
 
