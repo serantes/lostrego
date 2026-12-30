@@ -17,6 +17,7 @@ class Job:
     failed: object = None
     quiet: bool = False
     generation: int = 0
+    cancel: object = None  # Event that interrupts it, if it can be.
     started: float = 0.0
 
 

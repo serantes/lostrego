@@ -30,6 +30,7 @@
   keys, and `COUNT(*)` without `WHERE` reads no records.
 - `ORDER BY key` with `LIMIT` only reads the records it needs, and queries do
   not copy the large values they do not use.
+- Backups, dumps and checks can be cancelled, with a button in the status bar.
 - The window stays responsive while a page with large values, or the result of
   a query, is prepared.
 - Fixed: the record form changed non-breaking spaces and the U+2028 and U+2029

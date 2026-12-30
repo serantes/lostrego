@@ -1103,3 +1103,74 @@ def test_view_record(window, tmp_path, monkeypatch):
     window.open_database(str(tmp_path / 'db'))
     settle(app, window)
     assert window.edit_button.text() == 'Edit…'
+
+
+@pytest.mark.parametrize('operation', ['backup', 'dump', 'check'])
+def test_cancel_operation(window, tmp_path, monkeypatch, operation):
+    """Slow operations show a button that cancels them."""
+    app = QApplication.instance()
+    monkeypatch.setattr(main_window, 'SLOW_JOB_SECONDS', 0.05)
+    monkeypatch.setattr(main_window.QFileDialog, 'getExistingDirectory',
+                        lambda *_: str(tmp_path / 'out'))
+    monkeypatch.setattr(main_window.QFileDialog, 'getSaveFileName',
+                        lambda *_: (str(tmp_path / 'out.dump'), ''))
+    check_cancel, started = core.check_cancel, threading.Event()
+
+    def wait(cancel):
+        started.set()
+        cancel.wait(10)
+        check_cancel(cancel)
+
+    monkeypatch.setattr(core, 'check_cancel', wait)
+    {'backup': window.backup, 'dump': window.dump_database,
+     'check': window.check_database}[operation]()
+    assert started.wait(10)
+    time.sleep(0.1)
+    window.update_progress()
+    assert window.stop_button.isVisible() and window.stop_button.isEnabled()
+    window.stop_button.click()
+    assert not window.stop_button.isEnabled()
+    assert 'cancelling' in window.statusBar().currentMessage()
+    settle(app, window)
+    assert not window.stop_button.isVisible()
+    assert f'{operation.capitalize()}: cancelled' in window.log.toPlainText()
+    assert not window.messages and window.run_button.isEnabled()
+    assert not (tmp_path / 'out.dump').exists()
+    assert not list((tmp_path / 'out').glob('*'))
+
+
+def test_other_operations_have_no_cancel_button(window, monkeypatch):
+    """What cannot be cancelled does not offer it."""
+    app, release = QApplication.instance(), threading.Event()
+    monkeypatch.setattr(main_window, 'SLOW_JOB_SECONDS', 0.05)
+    window.submit('Slow', lambda: release.wait(10))
+    time.sleep(0.2)
+    window.update_progress()
+    assert 'Slow' in window.statusBar().currentMessage()
+    assert not window.stop_button.isVisible()
+    release.set()
+    settle(app, window)
+
+
+def test_quit_cancels_after_asking(window, tmp_path, monkeypatch):
+    """Quitting during a backup asks, and then removes the partial copy."""
+    asked, wait = [], window.worker.wait
+    monkeypatch.setattr(main_window.QFileDialog, 'getExistingDirectory',
+                        lambda *_: str(tmp_path / 'out'))
+    monkeypatch.setattr(MainWindow, 'confirm',
+                        lambda *args: asked.append(args[1]) or True)
+    monkeypatch.setattr(main_window.os, '_exit',
+                        lambda _: pytest.fail('Not needed'))
+    monkeypatch.setattr(window.worker, 'wait',
+                        lambda time: wait(100 if time == 3000 else time))
+    check_cancel = core.check_cancel
+
+    def slow(cancel):
+        cancel.wait(10)
+        check_cancel(cancel)
+
+    monkeypatch.setattr(core, 'check_cancel', slow)
+    window.backup()
+    window.close()
+    assert asked == ['Quit'] and window.worker.isFinished()
+    assert not list((tmp_path / 'out').glob('*'))

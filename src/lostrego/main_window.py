@@ -297,6 +297,9 @@ class MainWindow(QMainWindow):
         self.change_label = QLabel()
         self.statusBar().addWidget(self.path_label, 1)
         self.statusBar().addPermanentWidget(self.change_label)
+        self.stop_button = make_button('Cancel', self.stop_job)
+        self.stop_button.hide()
+        self.statusBar().addPermanentWidget(self.stop_button)
 
     def build_data_tab(self):
         """Records tab."""
@@ -615,9 +618,14 @@ class MainWindow(QMainWindow):
 
     # -- Jobs --------------------------------------------------------------
 
-    def submit(self, title, function, done=None, failed=None, quiet=False):
-        """Queue a job. ``done`` receives the result in the window."""
-        job = Job(title, function, done, failed, quiet, self.generation)
+    def submit(self, title, function, done=None, failed=None, quiet=False,
+               cancel=None):
+        """Queue a job. ``done`` receives the result in the window.
+
+        If it takes long, there is a button to set the event ``cancel``.
+        """
+        job = Job(title, function, done, failed, quiet, self.generation,
+                  cancel=cancel)
         self.pending.append(job)
         self.worker.jobs.put(job)
         self.update_state()
@@ -644,7 +652,7 @@ class MainWindow(QMainWindow):
         if job.failed and job.failed(error):
             return
         if isinstance(error, core.CancelledError):
-            self.query_label.setText(str(error))
+            self.write_log(f'{job.title}: cancelled')
             return
         if isinstance(error, lmdb.MapFullError):
             self.offer_resize(job)
@@ -671,16 +679,33 @@ class MainWindow(QMainWindow):
     def update_progress(self):
         """Show what the worker thread is doing."""
         visible = [job for job in self.pending if not job.quiet]
+        self.stop_button.setVisible(False)
         if not visible:
             if self.statusBar().currentMessage():
                 self.statusBar().clearMessage()
             return
         job = visible[0]
         elapsed = time.monotonic() - job.started if job.started else 0
-        if elapsed > SLOW_JOB_SECONDS:
+        if elapsed <= SLOW_JOB_SECONDS:
+            return
+        if job.cancel is not None:
+            cancelled = job.cancel.is_set()
+            self.stop_button.setVisible(True)
+            self.stop_button.setEnabled(not cancelled)
+            self.statusBar().showMessage(
+                f'{job.title}: cancelling…' if cancelled
+                else f'{job.title}: {elapsed:.0f} s')
+        else:
             self.statusBar().showMessage(
                 f'{job.title}: {elapsed:.0f} s. If another application is '
                 'writing, this has to wait until it finishes.')
+
+    def stop_job(self):
+        """Cancel the operation in progress, if it can be."""
+        for job in self.pending:
+            if job.cancel is not None:
+                job.cancel.set()
+        self.update_progress()
 
     def confirm(self, title, text):
         """Ask for confirmation, with "No" as the default."""
@@ -1600,8 +1625,9 @@ class MainWindow(QMainWindow):
             self.settings.value('backup_folder', self.last_folder()))
         if folder:
             self.settings.setValue('backup_folder', folder)
-            self.submit('Backup', lambda: self.manager.backup(folder),
-                        self.backed_up)
+            cancel = threading.Event()
+            self.submit('Backup', lambda: self.manager.backup(
+                folder, cancel=cancel), self.backed_up, cancel=cancel)
 
     def backed_up(self, path):
         """The backup has finished."""
@@ -1613,9 +1639,10 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getSaveFileName(
             self, 'Dump to text', f'{Path(self.db_path).name}.dump')
         if path:
-            self.submit('Dump', lambda: self.manager.dump(path, names),
-                        lambda total: self.write_log(
-                            f'{total} records dumped to {path}'))
+            cancel = threading.Event()
+            self.submit('Dump', lambda: self.manager.dump(
+                path, names, cancel), lambda total: self.write_log(
+                    f'{total} records dumped to {path}'), cancel=cancel)
 
     def restore(self):
         """Restore a backup or a dump."""
@@ -1710,7 +1737,9 @@ class MainWindow(QMainWindow):
                            f'{len(problems)} problems')
             for problem in problems:
                 self.write_log(f'  {problem}')
-        self.submit('Check', self.manager.check, done)
+        cancel = threading.Event()
+        self.submit('Check', lambda: self.manager.check(cancel), done,
+                    cancel=cancel)
 
     def show_readers(self):
         """List the readers and release the dead ones."""
@@ -1774,6 +1803,7 @@ class MainWindow(QMainWindow):
         self.monitor.stop()
         self.worker.jobs.put(Job('Close', self.manager.close))
         self.worker.jobs.put(None)
+        cancels = [job.cancel for job in self.pending if job.cancel]
         self.pending = []
         self.generation += 1
         self.worker.succeeded.disconnect()
@@ -1784,6 +1814,10 @@ class MainWindow(QMainWindow):
                     'another application to finish writing.\n\nQuit without '
                     'waiting? Anything not yet committed will not be saved; '
                     'the database will not be damaged.'):
+                for cancel in cancels:
+                    cancel.set()
+                if cancels and self.worker.wait(5000):
+                    break  # It has stopped and removed what it had written.
                 self.settings.sync()
                 # The thread is waiting inside LMDB and cannot be interrupted.
                 os._exit(0)

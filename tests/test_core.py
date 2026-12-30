@@ -804,6 +804,81 @@ def test_resize_after_writing(db):
     assert db.stats().map_size == 32 * MIB
 
 
+class CancelLater(threading.Event):
+    """Event that sets itself after being checked a number of times."""
+
+    def __init__(self, checks):
+        super().__init__()
+        self.checks = checks
+
+    def is_set(self):
+        """Count the check."""
+        self.checks -= 1
+        if self.checks < 0:
+            self.set()
+        return super().is_set()
+
+
+@pytest.mark.parametrize('compact', [True, False])
+@pytest.mark.parametrize('checks', [0, 1, 3])
+def test_cancel_backup(db, tmp_path, monkeypatch, compact, checks):
+    """A cancelled backup leaves nothing behind and the database works."""
+    monkeypatch.setattr(core, 'COPY_CHUNK', 4096)
+    folder, threads = tmp_path / 'backups', threading.active_count()
+    with pytest.raises(core.CancelledError):
+        db.backup(folder, compact, CancelLater(checks))
+    assert not list(folder.iterdir())
+    assert threading.active_count() == threads
+    db.save_record('people', b'after', b'1')
+    saved = core.LmdbManager()
+    saved.open(db.backup(folder, compact, threading.Event()), readonly=True)
+    assert snapshot(saved) == snapshot(db)
+    saved.close()
+
+
+def test_cancel_large_backup(tmp_path):
+    """The copy stops halfway, with LMDB blocked writing to the pipe."""
+    manager = core.LmdbManager()
+    manager.create(tmp_path / 'db', map_size=64 * MIB)
+    manager.create_table('t')
+    with manager.write() as txn:
+        table = core.open_table(manager.env, txn, 't')
+        for index in range(200):
+            txn.put(b'%d' % index, b'x' * 100000, db=table)
+    for compact in (True, False):
+        with pytest.raises(core.CancelledError):
+            manager.backup(tmp_path / 'backups', compact, CancelLater(3))
+        assert not list((tmp_path / 'backups').iterdir())
+    assert manager.page('t').records
+    manager.close()
+
+
+def test_failed_backup(db, tmp_path, monkeypatch):
+    """An error on writing is reported, and removes what was written."""
+    def fail(_):
+        raise OSError('disk full')
+
+    monkeypatch.setattr(core, 'COPY_SYNC_BYTES', 1)
+    monkeypatch.setattr(core.os, 'fsync', fail)
+    with pytest.raises(OSError, match='disk full'):
+        db.backup(tmp_path / 'backups')
+    assert not list((tmp_path / 'backups').iterdir())
+
+
+@pytest.mark.parametrize('checks', [0, 1000])
+def test_cancel_dump_and_check(db, tmp_path, checks):
+    """A cancelled dump keeps the previous file."""
+    target = tmp_path / 'dump.txt'
+    target.write_text('previous')
+    with pytest.raises(core.CancelledError):
+        db.dump(target, cancel=CancelLater(checks))
+    assert target.read_text() == 'previous'
+    assert not list(tmp_path.glob('*.partial'))
+    with pytest.raises(core.CancelledError):
+        db.check(CancelLater(checks))
+    assert db.check(threading.Event())[1] == []
+
+
 @pytest.mark.parametrize('operation', ['backup', 'compact'])
 def test_copies_reach_the_disk_first(db, tmp_path, monkeypatch, operation):
     """A copy is flushed before it takes its final name."""

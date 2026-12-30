@@ -25,6 +25,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
@@ -48,6 +49,10 @@ DEFAULT_MAX_READERS = 126
 DEFAULT_PAGE_SIZE = 500
 MAX_PAGE_BYTES = 64 * 1024 ** 2
 MIN_RESTORE_MAP_SIZE = 1024 ** 2
+COPY_CHUNK = 1024 ** 2
+# How much of a copy is written between flushes. All at once at the end, they
+# would take most of the time and could not be cancelled.
+COPY_SYNC_BYTES = 32 * 1024 ** 2
 
 # sizeof(MDB_db): size of the value describing each table in the main one.
 SUBDB_RECORD_SIZE = 48
@@ -82,6 +87,12 @@ class BusyError(ManagerError):
 
 class CancelledError(ManagerError):
     """The user cancelled the operation."""
+
+
+def check_cancel(cancel):
+    """Raise ``CancelledError`` if the event ``cancel`` is set."""
+    if cancel is not None and cancel.is_set():
+        raise CancelledError('Operation cancelled')
 
 
 # --------------------------------------------------------------------------
@@ -481,7 +492,7 @@ def read_dump(handle):
         yield name, flags, records(convert)
 
 
-def write_dump(env, txn, handle, names):
+def write_dump(env, txn, handle, names, cancel=None):
     """Write tables in mdb_dump format. Return the number of records."""
     info = env.info()
     total = 0
@@ -499,6 +510,7 @@ def write_dump(env, txn, handle, names):
         lines += [b'db_pagesize=%d' % env.stat()['psize'], b'HEADER=END']
         handle.write(b'\n'.join(lines) + b'\n')
         for key, value in iter_records(env, txn, name):
+            check_cancel(cancel)
             handle.write(b' %s\n %s\n' % (key.hex().encode(),
                                           value.hex().encode()))
             total += 1
@@ -818,13 +830,14 @@ class LmdbManager:
 
     # -- Backups -----------------------------------------------------------
 
-    def backup(self, folder, compact=True):
+    def backup(self, folder, compact=True, cancel=None):
         """Consistent hot copy into ``folder``. Return its path.
 
-        Other applications can keep reading and writing.
+        Other applications can keep reading and writing. Setting the event
+        ``cancel`` interrupts it and leaves nothing behind.
         """
         target = Path(folder) / self._stamped_name()
-        self.copy_to(target, compact)
+        self.copy_to(target, compact, cancel)
         return target
 
     def _stamped_name(self):
@@ -833,21 +846,24 @@ class LmdbManager:
         stem = self.path.name if self.subdir else self.path.stem
         return f'{stem}-{stamp}{suffix}'
 
-    def copy_to(self, target, compact=True):
+    def copy_to(self, target, compact=True, cancel=None):
         """Copy the environment to a new path and check the result."""
         with self.read():
             pass  # Adopt the map size if another process changed it.
-        copy_env(self.env, target, self.subdir, compact)
+        copy_env(self.env, target, self.subdir, compact, cancel)
 
-    def dump(self, target, names=None):
-        """Dump tables to text in mdb_dump format."""
+    def dump(self, target, names=None, cancel=None):
+        """Dump tables to text in mdb_dump format.
+
+        If the event ``cancel`` is set, an existing file is left as it was.
+        """
         target = Path(target)
         partial = target.with_name(target.name + '.partial')
         try:
             with self.read() as txn, open(partial, 'wb') as handle:
                 if names is None:
                     names = [None, *table_names(self.env, txn)]
-                total = write_dump(self.env, txn, handle, names)
+                total = write_dump(self.env, txn, handle, names, cancel)
             os.replace(partial, target)
         finally:
             partial.unlink(missing_ok=True)
@@ -1012,8 +1028,7 @@ class LmdbManager:
                     with txn.cursor(database) as cursor:
                         for _ in cursor:
                             count += 1
-                            if cancel is not None and cancel.is_set():
-                                raise CancelledError('Operation cancelled')
+                            check_cancel(cancel)
                 except lmdb.Error as exc:
                     problems.append(f'{label}: {exc}')
                     continue
@@ -1109,7 +1124,44 @@ def open_source(path, subdir, max_dbs=DEFAULT_MAX_DBS):
         raise ManagerError(f'Could not open {path}: {exc}') from exc
 
 
-def copy_env(env, target, subdir, compact):
+def write_copy(env, path, compact, cancel):
+    """Copy ``env`` to a new file, stopping if ``cancel`` is set.
+
+    LMDB copies everything in a single call that cannot be interrupted, so it
+    writes to a pipe: when it is closed at this end, LMDB gives up.
+    """
+    reader, writer = os.pipe()
+    errors = []
+
+    def copy():
+        try:
+            env.copyfd(writer, compact=compact)
+        except Exception as exc:  # Raised below, in the calling thread.
+            errors.append(exc)
+        finally:
+            os.close(writer)
+
+    thread = threading.Thread(target=copy, name='copy')
+    thread.start()
+    try:
+        with open(path, 'xb') as handle:
+            pending = 0
+            while chunk := os.read(reader, COPY_CHUNK):
+                check_cancel(cancel)
+                handle.write(chunk)
+                pending += len(chunk)
+                if pending >= COPY_SYNC_BYTES:
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                    pending = 0
+    finally:
+        os.close(reader)
+        thread.join()
+    if errors:
+        raise errors[0]
+
+
+def copy_env(env, target, subdir, compact, cancel=None):
     """Copy ``env`` to ``target`` and check that the copy is readable.
 
     A temporary name is used while writing: if ``target`` exists, the copy
@@ -1123,11 +1175,10 @@ def copy_env(env, target, subdir, compact):
     try:
         if env.flags()['subdir']:
             partial.mkdir()
-            env.copy(str(partial), compact=compact)
             copied = partial / DATA_FILE
         else:
-            env.copy(str(partial), compact=compact)
             copied = partial
+        write_copy(env, copied, compact, cancel)
         with lmdb.open(str(copied), subdir=False, readonly=True, lock=False,
                        create=False, map_size=0,
                        max_dbs=DEFAULT_MAX_DBS) as copy:
@@ -1138,6 +1189,7 @@ def copy_env(env, target, subdir, compact):
         sync_file(copied)
         if copied is not partial:
             sync_folder(partial)
+        check_cancel(cancel)
         if subdir:
             if copied is partial:
                 raise ManagerError('Unsupported copy type')

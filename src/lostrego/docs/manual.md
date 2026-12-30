@@ -601,6 +601,10 @@ directly.
 It is written under a temporary name ending in `.partial` and opened to check
 it before getting its final name. A backup without that ending is complete.
 
+If it takes more than a second, the status bar shows a *Cancel* button, as with
+dumps and with *Check*. Cancelling removes what had been written; when dumping
+over an existing file, that file is kept.
+
 Do not copy `data.mdb` with the file manager while it is in use: the copy may
 mix data from different moments.
 
