@@ -122,6 +122,7 @@ available.
 | --- | --- |
 | Query | Runs `SELECT * FROM table LIMIT 100` in the *Query* tab |
 | Dump to text… | Writes this table in [text format](#text-dumps) |
+| Import… | Adds the records of a [CSV or JSON file](#importing-files) |
 | Rename… | Copies the table under a new name and drops the original |
 | Duplicate… | Copies the table under a new name |
 | Empty… | Deletes every record and keeps the table |
@@ -152,6 +153,38 @@ adds them for you. Hovering over a table in the list shows its options.
 
 With *dupsort* the values are limited to 511 bytes, the same as keys. With
 *integerkey* all the keys of the table must have the same size, 4 or 8 bytes.
+
+### Importing files
+
+*Import…* adds to the table the records of a file:
+
+- **CSV**, with commas, semicolons, tabs or bars. The separator and the
+  encoding are detected.
+- **JSON**, if the name ends in `.json`, `.jsonl` or `.ndjson`: a list of
+  documents, a document per line, or a single document with a value for each
+  key.
+
+The form shows the first records as they will be, and asks for:
+
+- **Key**: the column with the key.
+- **Value**: a column, or a JSON document with all the others.
+- **Recognize numbers, true, false and null**: only for the documents made from
+  a CSV. Empty cells are null. Numbers with leading zeros, such as postal
+  codes, or with more digits than can be kept, remain texts.
+- **If the key exists**: stop, keep the existing record or replace it. In a
+  *dupsort* table the key gets another value, and only a repeated value counts
+  as existing.
+
+Keys and values are written in the format chosen for the table in the *Data*
+tab, as in [INSERT](#adding-records-with-a-query). Choose `hex` before importing
+binary data exported as `0x00ff`.
+
+Everything is done in one transaction, so with any error nothing is imported,
+and the message says in which line or record it is. Meanwhile the other
+applications can read but not write. It can be cancelled.
+
+A CSV or JSON exported from a query with `key` and `value` can be imported as
+it is.
 
 ## Data tab
 
@@ -815,7 +848,7 @@ buttons only work while their tab is visible.
 
 On Linux, in `~/.config/iserantes/lostrego/Lostrego.conf`: the history, the
 last queries, the saved ones, what you choose in *Settings*, the shortcuts you
-have changed, the formats of the tables, the last backup folder, the size of
+have changed, the formats of the tables, the last folders used, the size of
 the window and its panels and, if it has to be opened again, the last database.
 Nothing is stored in your databases.
 

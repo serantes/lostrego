@@ -39,18 +39,6 @@ def plain_tooltip(text):
     return text
 
 
-def unique_names(names):
-    """Tell repeated names apart with a number: ``key``, ``key_2``."""
-    result, used = [], set(names)
-    for name in names:
-        unique, number = name, 1
-        while unique in result or (number > 1 and unique in used):
-            number += 1
-            unique = f'{name}_{number}'
-        result.append(unique)
-    return result
-
-
 def format_size(size):
     """Human-readable size."""
     for unit in ('B', 'KiB', 'MiB', 'GiB'):

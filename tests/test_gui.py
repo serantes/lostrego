@@ -19,11 +19,12 @@ from PySide6.QtWidgets import (
     QMessageBox,
 )
 
-from lostrego import __version__, core, main_window
+from lostrego import __version__, core, importing, main_window
 from lostrego import query as query_language
 from lostrego.app import parse_args
 from lostrego.constants import ICON_PATH, MIB
 from lostrego.dialogs import (
+    ImportDialog,
     RecordDialog,
     RestoreDialog,
     RowDialog,
@@ -558,7 +559,7 @@ def test_readonly_disables_changes(window, tmp_path, monkeypatch):
                'compact'}
     entries = {'Query', 'Dump to text…'}
     assert state() == (reading | changes, entries | {
-        'Rename…', 'Duplicate…', 'Empty…', 'Drop…'})
+        'Import…', 'Rename…', 'Duplicate…', 'Empty…', 'Drop…'})
     window.open_readonly.setChecked(True)
     window.open_database(str(tmp_path / 'db'))
     assert state() == (reading, entries)
@@ -1473,3 +1474,69 @@ def test_confirm_shows_plain_text(window, monkeypatch):
     box = shown[0]
     assert box.textFormat() == Qt.TextFormat.PlainText
     assert box.defaultButton() == box.button(QMessageBox.StandardButton.No)
+
+
+def test_import_dialog(tmp_path):
+    """The form proposes the columns and shows the result."""
+    app = QApplication.instance() or QApplication([])
+    path = tmp_path / 'people.csv'
+    path.write_text('name;ID;zip\nAna;1;0150\nBrais;2;\n', encoding='utf-8')
+    dialog = ImportDialog(importing.examine(path), 'people')
+    assert dialog.delimiter.currentData() == ';'
+    options = dialog.options()
+    assert (options.key, options.value) == ('ID', None)
+    assert dialog.preview.toPlainText() == (
+        '1  →  {"name": "Ana", "zip": "0150"}\n'
+        '2  →  {"name": "Brais", "zip": null}')
+    dialog.convert.setChecked(False)
+    assert dialog.preview.toPlainText().endswith('"zip": ""}')
+    dialog.value.setCurrentText('name')
+    assert dialog.preview.toPlainText() == '1  →  Ana\n2  →  Brais'
+    assert not dialog.convert.isEnabled() and dialog.problem() is None
+    dialog.header.setChecked(False)
+    assert dialog.names == ['column 1', 'column 2', 'column 3']
+    assert len(dialog.preview.toPlainText().split('\n')) == 3
+    dialog.delimiter.setCurrentIndex(dialog.delimiter.findData('|'))
+    assert 'no columns for the value' in dialog.problem()
+
+    path = tmp_path / 'people.json'
+    path.write_text('[{"key": "a", "value": 1}, {"value": 2}]')
+    dialog = ImportDialog(importing.examine(path), 'people')
+    assert (dialog.options().key, dialog.options().value) == ('key', 'value')
+    assert dialog.preview.toPlainText() == 'a  →  1\n("key" is missing)'
+    assert app is not None
+
+
+def test_import_file(window, tmp_path, monkeypatch):
+    """From the menu of the table to the records."""
+    app = QApplication.instance()
+    path, modes = tmp_path / 'new.csv', ['stop', 'skip', 'replace']
+    path.write_text('key,value\np:000,x\na,1\n')
+    monkeypatch.setattr(main_window.QFileDialog, 'getOpenFileName',
+                        lambda *_: (str(path), ''))
+
+    def accept(dialog):
+        dialog.repeated.setCurrentIndex(
+            dialog.repeated.findData(modes.pop(0)))
+        return True
+
+    monkeypatch.setattr(ImportDialog, 'exec', accept)
+
+    def load():
+        window.messages.clear()
+        window.import_file()
+        settle(app, window)
+        return window.messages, window.data_model.rows[0][:2]
+
+    messages, first = load()
+    assert 'Line 2: "p:000" already exists' in messages[0]
+    assert first[0] == 'p:000'
+    messages, first = load()
+    assert messages == ['1 records imported into "people", 1 skipped because '
+                        'they already existed'] and first == ['a', '1']
+    messages, _ = load()
+    assert messages == ['2 records imported into "people"']
+    assert window.data_model.rows[1][:2] == ['p:000', 'x']
+    path.write_text('')
+    messages, _ = load()
+    assert messages == ['new.csv has no records']

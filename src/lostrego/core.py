@@ -187,6 +187,18 @@ def to_text(raw, codec):
     return raw.decode('utf-8')
 
 
+def unique_names(names):
+    """Tell repeated names apart with a number: ``key``, ``key_2``."""
+    result, used = [], set(names)
+    for name in names:
+        unique, number = name, 1
+        while unique in result or (number > 1 and unique in used):
+            number += 1
+            unique = f'{name}_{number}'
+        result.append(unique)
+    return result
+
+
 def format_json(raw):
     """Indented JSON, only for display (raises ``ValueError``)."""
     try:

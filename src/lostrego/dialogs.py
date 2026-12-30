@@ -25,7 +25,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import core
+from . import core, importing
+from .changes import shorten
 from .constants import MIB
 from .widgets import JSON_FORMATTED, TextEdit, make_button, make_codec_combo
 
@@ -393,6 +394,128 @@ class RowDialog(QDialog):
         label = QLabel(text)
         label.setTextFormat(Qt.TextFormat.PlainText)
         return label
+
+
+class ImportDialog(FormDialog):
+    """How to import a file: columns, format and repeated keys."""
+
+    REPEATED = {
+        importing.ON_REPEATED_STOP: 'Stop without importing anything',
+        importing.ON_REPEATED_SKIP: 'Keep the existing record',
+        importing.ON_REPEATED_REPLACE: 'Replace the existing record',
+    }
+    ENCODINGS = {'utf-8-sig': 'UTF-8', 'utf-16': 'UTF-16',
+                 'cp1252': 'Windows-1252', 'latin-1': 'ISO-8859-1'}
+    PREVIEW_ROWS = 5
+
+    def __init__(self, source, table, parent=None):
+        """Create the dialog.
+
+        Args:
+            source: File, already examined.
+            table: Visible name of the table.
+            parent: Parent widget.
+        """
+        super().__init__('Import', parent)
+        self.resize(680, 460)
+        self.source = source
+        self.names = []
+        self.form.addRow('File', RowDialog.label(source.path.name))
+        self.form.addRow('Table', RowDialog.label(table))
+        self.delimiter, self.header = QComboBox(), QCheckBox(
+            'The first row has the names of the columns')
+        self.key, self.value = QComboBox(), QComboBox()
+        self.convert = QCheckBox('Recognize numbers, true, false and null')
+        self.convert.setToolTip('Otherwise every cell is a text. Numbers with '
+                                'leading zeros are always texts')
+        self.repeated = QComboBox()
+        self.preview = QPlainTextEdit()
+        for text, name in importing.DELIMITERS.items():
+            self.delimiter.addItem(name, text)
+        self.header.setChecked(True)
+        self.convert.setChecked(True)
+        for mode, text in self.REPEATED.items():
+            self.repeated.addItem(text, mode)
+        self.preview.setReadOnly(True)
+        self.preview.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.preview.setFont(QFontDatabase.systemFont(
+            QFontDatabase.SystemFont.FixedFont))
+        if source.is_csv:
+            self.delimiter.setCurrentIndex(self.delimiter.findData(
+                importing.find_delimiter(source)))
+            self.form.addRow('Encoding', QLabel(
+                self.ENCODINGS[source.encoding]))
+            self.form.addRow('Separator', self.delimiter)
+            self.form.addRow('', self.header)
+        self.form.addRow('Key', self.key)
+        self.form.addRow('Value', self.value)
+        if source.is_csv:
+            self.form.addRow('', self.convert)
+        self.form.addRow('If the key exists', self.repeated)
+        self.form.addRow('First records', self.preview)
+        self.fill_columns()
+        self.delimiter.currentIndexChanged.connect(self.fill_columns)
+        self.header.toggled.connect(self.fill_columns)
+        for combo in (self.key, self.value):
+            combo.currentIndexChanged.connect(self.show_preview)
+        self.convert.toggled.connect(self.show_preview)
+
+    def options(self):
+        """Chosen options."""
+        key, value = self.key.currentIndex(), self.value.currentIndex()
+        return importing.Options(
+            self.names[key] if key >= 0 and self.names else '',
+            self.names[value - 1] if value > 0 else None,
+            self.convert.isChecked(), self.repeated.currentData(),
+            self.delimiter.currentData(), self.header.isChecked())
+
+    def fill_columns(self, *_):
+        """Offer the columns, proposing the most likely ones."""
+        try:
+            self.names = self.source.names(self.options())
+        except importing.csv.Error:
+            self.names = []
+        for combo in (self.key, self.value):
+            combo.blockSignals(True)
+            combo.clear()
+        self.key.addItems(self.names)
+        self.value.addItems(['JSON document with the other columns',
+                             *self.names])
+        lowered = [name.lower() for name in self.names]
+        for name in ('key', 'id'):
+            if name in lowered:
+                self.key.setCurrentIndex(lowered.index(name))
+                break
+        if 'value' in lowered:
+            self.value.setCurrentIndex(lowered.index('value') + 1)
+        for combo in (self.key, self.value):
+            combo.blockSignals(False)
+        self.show_preview()
+
+    def show_preview(self, *_):
+        """Show the first records as they will be imported."""
+        options, lines = self.options(), []
+        self.convert.setEnabled(options.value is None)
+        try:
+            for row in self.source.sample(options)[:self.PREVIEW_ROWS]:
+                try:
+                    key, value = importing.make_record(
+                        row, options, self.source.is_csv)
+                    lines.append(f'{shorten(key)}  →  {shorten(value)}')
+                except core.ManagerError as exc:
+                    lines.append(f'({exc})')
+        except importing.csv.Error as exc:
+            lines = [f'({exc})']
+        self.preview.setPlainText('\n'.join(lines))
+
+    def problem(self):
+        """Require columns for the key and the value."""
+        options = self.options()
+        if not self.names:
+            return 'No columns have been found.'
+        if options.value is None and len(self.names) < 2:
+            return 'There are no columns for the value.'
+        return None
 
 
 class SavedQueryDialog(FormDialog):

@@ -219,17 +219,23 @@ def execute_update(manager, query, codecs=('auto', 'auto'), cancel=None):
     return len(records)
 
 
+def value_format(txn, plan):
+    """Format in which the new values of a table are written."""
+    codec = plan.codecs[1]
+    if codec == 'auto' and plan.flags['integerdup']:
+        with txn.cursor(plan.database) as cursor:
+            size = len(cursor.value()) if cursor.first() else 8
+        codec = f'u{size * 8}-{NATIVE_SUFFIX}'
+    return codec
+
+
 # -- INSERT ----------------------------------------------------------------
 
 def execute_insert(manager, query, codecs=('auto', 'auto'), cancel=None):
     """Add the records and return how many. None can exist already."""
     with manager.write() as txn:
         plan = make_plan(manager.env, txn, query, codecs)
-        key_codec, value_codec = plan.codecs
-        if value_codec == 'auto' and plan.flags['integerdup']:
-            with txn.cursor(plan.database) as cursor:
-                size = len(cursor.value()) if cursor.first() else 8
-            value_codec = f'u{size * 8}-{NATIVE_SUFFIX}'
+        key_codec, value_codec = plan.codecs[0], value_format(txn, plan)
         for nodes in query.rows:
             check_cancel(cancel)
             values = {target: calculate(node, None, target)

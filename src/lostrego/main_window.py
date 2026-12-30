@@ -45,11 +45,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import __version__, changes, completion, core
+from . import __version__, changes, completion, core, importing
 from . import query as query_language
 from .constants import APP_NAME, MIB, ORGANIZATION, SETTINGS_NAME
 from .dialogs import (
     CreateDialog,
+    ImportDialog,
     RecordDialog,
     RestoreDialog,
     RowDialog,
@@ -68,7 +69,6 @@ from .widgets import (
     make_grid,
     make_icon_button,
     plain_tooltip,
-    unique_names,
 )
 from .worker import Job, Worker
 
@@ -144,7 +144,7 @@ def format_result(result, cancel):
 
 def rows_as_json(names, rows):
     """JSON of some rows: a document, or a list if there are several."""
-    names = unique_names(names)
+    names = core.unique_names(names)
     documents = [dict(zip(names, row)) for row in rows]
     text = json.dumps(documents if len(documents) > 1 else documents[0],
                       ensure_ascii=False, indent=2, default=core.display)
@@ -692,7 +692,8 @@ class MainWindow(QMainWindow):
                     'Other applications must support the change '
                     '(MDB_MAP_RESIZED) or reopen the database.'):
                 self.submit('Grow', lambda: self.manager.resize(size))
-                self.submit(job.title, job.function, job.done, job.failed)
+                self.submit(job.title, job.function, job.done, job.failed,
+                            cancel=job.cancel)
         self.submit('Read size', self.manager.stats, show)
 
     def update_progress(self):
@@ -1072,13 +1073,14 @@ class MainWindow(QMainWindow):
         menu.addAction('Query', self.query_table)
         menu.addAction('Dump to text…',
                        lambda: self.dump_database([self.table]))
+        load = menu.addAction('Import…', self.import_file)
         menu.addSeparator()
         rename = menu.addAction('Rename…', self.rename_table)
         copy = menu.addAction('Duplicate…', self.copy_table)
         menu.addSeparator()
         clear = menu.addAction('Empty…', self.clear_table)
         drop = menu.addAction('Drop…', self.drop_table)
-        for action in (copy, clear):
+        for action in (load, copy, clear):
             action.setEnabled(not self.readonly)
         for action in (rename, drop):
             action.setEnabled(not self.readonly and self.table is not None)
@@ -1141,6 +1143,39 @@ class MainWindow(QMainWindow):
             self.submit('Duplicate table',
                         lambda: self.manager.copy_table(source, name),
                         done)
+
+    def import_file(self):
+        """Import a CSV or JSON file into the selected table."""
+        path, _ = QFileDialog.getOpenFileName(
+            self, 'Import', self.settings.value('import_folder',
+                                                self.last_folder()),
+            'CSV and JSON (*.csv *.tsv *.txt *.json *.jsonl *.ndjson);;'
+            'All files (*)')
+        if path:
+            self.settings.setValue('import_folder', str(Path(path).parent))
+            table, label = self.table, self.table_label()
+            self.submit('Read file', lambda: importing.examine(path),
+                        lambda source: self.ask_import(source, table, label))
+
+    def ask_import(self, source, table, label):
+        """Ask how to import a file, already examined."""
+        dialog = ImportDialog(source, label, self)
+        if not dialog.exec():
+            return
+        options, cancel = dialog.options(), threading.Event()
+        codecs = self.codecs.get(table, ('auto', 'auto'))
+
+        def done(result):
+            text = f'{result[0]} records imported into "{label}"'
+            if result[1]:
+                text += f', {result[1]} skipped because they already existed'
+            self.write_log(f'{source.path.name}: {text}')
+            QMessageBox.information(self, 'Import', text)
+            self.refresh()
+
+        self.submit('Import', lambda: importing.import_records(
+            self.manager, table, source, options, codecs, cancel), done,
+            cancel=cancel)
 
     def clear_table(self):
         """Empty the selected table."""
@@ -1787,7 +1822,7 @@ class MainWindow(QMainWindow):
             with open(partial, 'w', encoding='utf-8', newline='',
                       errors='backslashreplace') as handle:
                 if path.suffix.lower() == '.json':
-                    names = unique_names(self.result.columns)
+                    names = core.unique_names(self.result.columns)
                     json.dump([dict(zip(names, row))
                                for row in self.result.rows], handle,
                               ensure_ascii=False, indent=2,

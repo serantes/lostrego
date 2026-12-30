@@ -73,6 +73,7 @@ the application with a given database, and for the open test file.
 | `src/lostrego/core.py` | Qt-free core: tables, records, backups and maintenance |
 | `src/lostrego/query.py`, `expressions.py` | Query language |
 | `src/lostrego/changes.py` | `UPDATE` and `INSERT` queries |
+| `src/lostrego/importing.py` | Import of CSV and JSON files |
 | `src/lostrego/completion.py`, `editor.py` | Suggestions while typing a query |
 | `src/lostrego/worker.py` | Thread that runs every LMDB operation |
 | `src/lostrego/widgets.py`, `dialogs.py`, `main_window.py` | Interface |
