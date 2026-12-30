@@ -30,6 +30,8 @@ SYNTAX = [
     'GROUP BY', 'ORDER BY', 'NULLS FIRST', 'NULLS LAST',
     *(word.upper() for word in sorted(KEYWORDS - {'by', 'group', 'order'})),
 ]
+# Words that only make sense in the queries that start with others.
+OWN_WORDS = {'update': 'SET', 'insert': 'VALUES'}
 
 
 @dataclass
@@ -166,11 +168,20 @@ def is_keyword(token, *words):
     return token.kind == 'keyword' and token.value in words
 
 
+def expects_table(before):
+    """Tell whether a table goes after some tokens."""
+    if not before:
+        return False
+    words = [token.text.lower() for token in before[:3]]
+    return is_keyword(before[-1], 'from') or words in (
+        ['update'], ['insert', 'into'])
+
+
 def query_table(context, default=None):
-    """Table in FROM, or ``default`` if it is not written yet."""
+    """Table of the query, or ``default`` if it is not written yet."""
     for tokens in (context.before, context.after):
-        for token, following in zip(tokens, tokens[1:]):
-            if is_keyword(token, 'from') and following.kind in (
+        for index, following in enumerate(tokens[1:], 1):
+            if expects_table(tokens[:index]) and following.kind in (
                     'name', 'quoted', 'keyword'):
                 if following.text == MAIN_LABEL:
                     return None
@@ -221,10 +232,11 @@ def suggest_words(context):
     """Fields, names given with AS, functions and keywords."""
     word = context.word
     if not context.before:
-        names = ['SELECT', 'DELETE FROM']
+        names = ['SELECT', 'DELETE FROM', 'INSERT INTO', 'UPDATE']
         fields = []
     else:
-        names = SYNTAX
+        own = OWN_WORDS.get(context.before[0].text.lower())
+        names = [own, *SYNTAX] if own else SYNTAX
         aliases = [following.value for tokens in (context.before,
                                                   context.after)
                    for token, following in zip(tokens, tokens[1:])
@@ -253,7 +265,7 @@ def suggest(context, tables, members):
         word is already complete.
     """
     before = context.before
-    if before and is_keyword(before[-1], 'from'):
+    if expects_table(before):
         result = suggest_tables(context.word, tables)
     elif before and is_keyword(before[-1], 'as'):
         return []  # It is a new name.

@@ -569,10 +569,13 @@ def test_readonly_disables_changes(window, tmp_path, monkeypatch):
 
     monkeypatch.setattr(MainWindow, 'save_record', unexpected)
     monkeypatch.setattr(MainWindow, 'confirm', unexpected)
-    window.query_edit.setPlainText('DELETE FROM people')
-    window.run_query()
-    settle(app, window)
-    assert 'read-only' in window.query_label.text()
+    for text in ('DELETE FROM people', "UPDATE people SET value = 'x'",
+                 "INSERT INTO people (key, value) VALUES ('k', 'v')"):
+        window.query_label.clear()
+        window.query_edit.setPlainText(text)
+        window.run_query()
+        settle(app, window)
+        assert 'read-only' in window.query_label.text()
     here = []
     monkeypatch.setattr(RestoreDialog, 'exec',
                         lambda dialog: here.append(dialog.here.isEnabled()))
@@ -1415,3 +1418,58 @@ def test_damaged_formats(window, tmp_path, stored):
     settle(app, window)
     assert window.codecs == {} and len(window.page.records) == 10
     assert not window.messages
+
+
+def test_update_and_insert(window, monkeypatch):
+    """UPDATE asks, showing the first change; INSERT does not need to."""
+    app, asked, answer = QApplication.instance(), [], [False]
+
+    def confirm(_window, title, text):
+        asked.append((title, text))
+        return answer[0]
+
+    monkeypatch.setattr(MainWindow, 'confirm', confirm)
+
+    def run(text):
+        window.query_edit.setPlainText(text)
+        window.run_query()
+        settle(app, window)
+        return window.query_label.text()
+
+    update = ("UPDATE people SET value.name = '<b>' WHERE key >= 'p:020'")
+    assert run(update) == '5 records would change'
+    title, text = asked.pop()
+    assert title == 'UPDATE' and 'Change 5 records' in text
+    assert 'First one: p:020' in text and 'no WHERE' not in text
+    assert 'Before: {"name": "Ana 20"}\nAfter: {"name": "<b>"}' in text
+    assert run("SELECT COUNT(*) FROM people WHERE value.name = '<b>'"
+               ).startswith('1 rows') and window.result.rows == [[0]]
+    answer[0] = True
+    assert run(update) == '5 records changed'
+    assert 'UPDATE: 5 records' in window.log.toPlainText()
+    asked.clear()
+    assert run(update) == '0 records would change' and not asked
+    run("UPDATE people SET value = 'x'")
+    assert 'There is no WHERE' in asked.pop()[1]
+    insert = "INSERT INTO people (key, value) VALUES ('a', '1'), ('b', '2')"
+    assert run(insert) == '2 records added' and not asked
+    assert [row[:2] for row in window.data_model.rows[:2]] == [
+        ['a', '1'], ['b', '2']]
+    assert 'already exists' in run(insert)
+    assert not window.messages
+
+
+def test_confirm_shows_plain_text(window, monkeypatch):
+    """Names and values that look like HTML are shown as they are."""
+    monkeypatch.undo()
+    shown = []
+
+    def execute(box):
+        shown.append(box)
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, 'exec', execute)
+    assert window.confirm('Title', '<b>x</b>')
+    box = shown[0]
+    assert box.textFormat() == Qt.TextFormat.PlainText
+    assert box.defaultButton() == box.button(QMessageBox.StandardButton.No)

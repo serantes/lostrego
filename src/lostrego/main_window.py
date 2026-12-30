@@ -45,7 +45,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import __version__, completion, core
+from . import __version__, changes, completion, core
 from . import query as query_language
 from .constants import APP_NAME, MIB, ORGANIZATION, SETTINGS_NAME
 from .dialogs import (
@@ -84,8 +84,11 @@ QUERY_HELP = '''<p><b>Syntax</b></p>
   [GROUP BY expression, ...] [HAVING condition]
   [ORDER BY expression [ASC | DESC] [NULLS FIRST | LAST], ...]
   [LIMIT n [OFFSET n]]
-DELETE FROM table [WHERE condition]</pre>
-<p><b>DELETE without WHERE deletes every record in the table.</b></p>
+DELETE FROM table [WHERE condition]
+UPDATE table SET value.path = expression, ... [WHERE condition]
+INSERT INTO table (key, value) VALUES (expression, expression), ...</pre>
+<p><b>DELETE and UPDATE without WHERE affect every record in the
+table.</b></p>
 <p><b>Fields:</b> key, value, size and, if the value is JSON,
 value.customer.name or value.lines.0.price</p>
 <p><b>Names:</b> value.name AS "Full name", which can then be used in the
@@ -726,9 +729,12 @@ class MainWindow(QMainWindow):
     def confirm(self, title, text):
         """Ask for confirmation, with "No" as the default."""
         buttons = QMessageBox.StandardButton
-        return QMessageBox.question(
-            self, title, text, buttons.Yes | buttons.No,
-            buttons.No) == buttons.Yes
+        box = QMessageBox(QMessageBox.Icon.Question, title, text,
+                          buttons.Yes | buttons.No, self)
+        box.setDefaultButton(buttons.No)
+        # The text may include names and values that look like HTML.
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        return box.exec() == buttons.Yes
 
     def write_log(self, text):
         """Add a line to the operation log."""
@@ -1655,7 +1661,7 @@ class MainWindow(QMainWindow):
             self.query_label.setText(str(exc))
             return
         self.remember_query(self.query_edit.toPlainText())
-        if query.action == 'delete' and self.readonly:
+        if query.action != 'select' and self.readonly:
             self.query_label.setText('The database is open read-only')
             return
         codecs = self.codecs.get(query.table, ('auto', 'auto'))
@@ -1666,6 +1672,18 @@ class MainWindow(QMainWindow):
             self.submit('Query', lambda: query_language.execute_delete(
                 self.manager, query, codecs, self.cancel, dry_run=True),
                 lambda count: self.confirm_delete(query, codecs, count),
+                self.query_failed)
+            return
+        if query.action == 'update':
+            self.submit('Query', lambda: changes.preview_update(
+                self.manager, query, codecs, self.cancel),
+                lambda preview: self.confirm_update(query, codecs, preview),
+                self.query_failed)
+            return
+        if query.action == 'insert':
+            self.submit('Query', lambda: changes.execute_insert(
+                self.manager, query, codecs, self.cancel),
+                lambda count: self.changed('INSERT', count, 'added'),
                 self.query_failed)
             return
 
@@ -1719,13 +1737,34 @@ class MainWindow(QMainWindow):
                     'applied to the data as it is at that moment.')
         if count and self.confirm('DELETE', text):
             self.submit('Query', lambda: query_language.execute_delete(
-                self.manager, query, codecs, self.cancel), self.deleted,
+                self.manager, query, codecs, self.cancel),
+                lambda count: self.changed('DELETE', count, 'deleted'),
                 self.query_failed)
 
-    def deleted(self, count):
-        """A DELETE has finished."""
-        self.query_label.setText(f'{count} records deleted')
-        self.write_log(f'DELETE: {count} records')
+    def confirm_update(self, query, codecs, preview):
+        """Confirm an UPDATE showing its extent and the first change."""
+        count = preview.count
+        self.query_label.setText(f'{count} records would change')
+        if not count:
+            return
+        where = '' if query.where else ('There is no WHERE: it applies to '
+                                        'the whole table.\n\n')
+        key, old, new = map(changes.shorten,
+                            (preview.key, preview.old, preview.new))
+        if self.confirm('UPDATE', (
+                f'{where}Change {count} records? There is no undo.\n\n'
+                f'First one: {key}\nBefore: {old}\nAfter: {new}\n\n'
+                'If another application writes before you confirm, it will '
+                'be applied to the data as it is at that moment.')):
+            self.submit('Query', lambda: changes.execute_update(
+                self.manager, query, codecs, self.cancel),
+                lambda count: self.changed('UPDATE', count, 'changed'),
+                self.query_failed)
+
+    def changed(self, action, count, done):
+        """A query that modifies data has finished."""
+        self.query_label.setText(f'{count} records {done}')
+        self.write_log(f'{action}: {count} records')
         self.refresh()
 
     def export_result(self):

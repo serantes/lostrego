@@ -30,6 +30,8 @@
   keys, and `COUNT(*)` without `WHERE` reads no records.
 - `ORDER BY key` with `LIMIT` only reads the records it needs, and queries do
   not copy the large values they do not use.
+- `UPDATE` changes values, or fields inside JSON ones, after showing how many
+  records change and the first of them. `INSERT` adds records.
 - The formats chosen for each table are remembered, for the recent databases.
 - Fixed: on creating, renaming or duplicating a table, the *Data* tab kept the
   formats of the previous one, unlike the queries.

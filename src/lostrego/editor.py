@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
 )
 
-from .completion import find_context
+from .completion import expects_table, find_context
 from .widgets import TextEdit
 
 MAX_VISIBLE = 10
@@ -68,10 +68,8 @@ class QueryEdit(TextEdit):
     @staticmethod
     def is_specific(context):
         """Tell whether enough has been typed to suggest unasked."""
-        before = context.before
-        return (len(context.word) >= MIN_LETTERS or bool(
-            before and before[-1].kind == 'keyword'
-            and before[-1].value == 'from'))
+        return (len(context.word) >= MIN_LETTERS
+                or expects_table(context.before))
 
     def refresh_suggestions(self):
         """Suggest again, with new data, if nothing has changed since."""

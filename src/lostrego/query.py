@@ -8,6 +8,11 @@ Grammar::
         [ORDER BY expression [ASC | DESC] [NULLS FIRST | LAST] [, ...]]
         [LIMIT n [OFFSET n]]
     DELETE FROM table [WHERE condition]
+    UPDATE table SET value[.path] = expression [, ...] [WHERE condition]
+    INSERT INTO table (key, value[.path] [, ...])
+        VALUES (expression [, ...]) [, ...]
+
+UPDATE and INSERT are run by :mod:`lostrego.changes`.
 
 Fields: ``key``, ``value``, ``size`` (bytes in the value) and, if the value
 is JSON, paths such as ``value.customer.name`` or ``value.lines.0.price``.
@@ -151,6 +156,8 @@ class Query:
     order: list = field(default_factory=list)
     limit: int | None = None
     offset: int = 0
+    targets: list = field(default_factory=list)  # Fields that are written.
+    rows: list = field(default_factory=list)  # Expressions for the targets.
 
 
 @dataclass
@@ -256,6 +263,10 @@ class Parser:
             self.expect('from')
             query.table = self.table()
             query.where = self.where()
+        elif self.accept_word('update'):
+            query = self.update()
+        elif self.accept_word('insert'):
+            query = self.insert()
         else:
             self.expect('select')
             query = self.select()
@@ -291,6 +302,80 @@ class Parser:
             if self.accept('offset'):
                 query.offset = self.integer()
         return query
+
+    def update(self):
+        """Parse what follows UPDATE."""
+        query = Query('update', self.table())
+        self.expect_word('set')
+
+        def assignment():
+            target = self.target()
+            self.expect('=')
+            return target, self.plain_expression()
+
+        targets, nodes = zip(*self.items(assignment))
+        query.targets, query.rows = list(targets), [list(nodes)]
+        if 'key' in targets:
+            raise QueryError('UPDATE cannot change the key')
+        self.check_targets(query.targets)
+        query.where = self.where()
+        return query
+
+    def insert(self):
+        """Parse what follows INSERT."""
+        self.expect_word('into')
+        query = Query('insert', self.table())
+
+        def parenthesized(parse_item):
+            self.expect('(')
+            items = self.items(parse_item)
+            self.expect(')')
+            return items
+
+        query.targets = parenthesized(self.target)
+        self.check_targets(query.targets)
+        if 'key' not in query.targets or len(query.targets) < 2:
+            raise QueryError('INSERT needs the key and the value')
+        self.expect_word('values')
+        query.rows = self.items(
+            lambda: parenthesized(self.plain_expression))
+        for nodes in query.rows:
+            if len(nodes) != len(query.targets):
+                raise QueryError(f'There are {len(query.targets)} fields but '
+                                 f'{len(nodes)} values')
+            if any(any(find(node, 'field')) for node in nodes):
+                raise QueryError('VALUES cannot use fields; text goes in '
+                                 'single quotes')
+        return query
+
+    def target(self):
+        """Field that is written."""
+        token = self.token
+        if token.kind not in ('name', 'quoted') or not (
+                token.value in ('key', 'value')
+                or token.value.startswith('value.')
+                and all(token.value.split('.'))):
+            self.fail('expected key, value or value.path')
+        self.index += 1
+        return token.value
+
+    @staticmethod
+    def check_targets(targets):
+        """Reject a field written twice, alone or as part of another."""
+        for index, target in enumerate(targets):
+            for other in targets[index + 1:]:
+                if f'{target}.'.startswith(f'{other}.') or (
+                        f'{other}.'.startswith(f'{target}.')):
+                    raise QueryError(f'{target} and {other} cannot be '
+                                     'written at the same time')
+
+    def plain_expression(self):
+        """Expression on a single record."""
+        node = self.expression()
+        if any(find(node, 'aggregate')):
+            raise QueryError('Functions such as COUNT or MAX can only be '
+                             'used in SELECT')
+        return node
 
     def items(self, parse_item):
         """One or more items separated by commas."""
@@ -373,6 +458,11 @@ class Parser:
         found = token.kind == 'name' and token.value.lower() == word
         self.index += found
         return found
+
+    def expect_word(self, word):
+        """Require a word that is only special here."""
+        if not self.accept_word(word):
+            self.fail(f'expected {word.upper()}')
 
     @staticmethod
     def resolve_groups(query):
@@ -1072,8 +1162,8 @@ def select_rows(env, txn, query, codecs, result, cancel, wanted):
 def execute(manager, query, codecs=('auto', 'auto'), cancel=None,
             default_limit=DEFAULT_QUERY_LIMIT):
     """Run a SELECT over a snapshot of the database."""
-    if query.action == 'delete':
-        raise QueryError('Use execute_delete to delete')
+    if query.action != 'select':
+        raise QueryError('Only SELECT returns rows')
     result = Result([column.label for column in query.columns], [])
     limit = default_limit if query.limit is None else query.limit
     # One extra row tells whether the default limit truncates.

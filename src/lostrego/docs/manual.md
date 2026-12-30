@@ -77,7 +77,7 @@ again. It is ticked when the program starts, unless you change it in
 [Settings](#settings). Databases you create are opened for writing.
 
 In this mode LMDB itself rejects writes, the buttons and menu entries that
-modify data are disabled and `DELETE` queries do not run. The status bar shows
+modify data are disabled and `DELETE`, `UPDATE` and `INSERT` do not run. The status bar shows
 *(read-only)*.
 
 A read-only database still needs its lock file, because readers register in
@@ -341,6 +341,11 @@ SELECT [DISTINCT] * | expression [AS name] [, ...]
     [LIMIT n [OFFSET n]]
 
 DELETE FROM table [WHERE condition]
+
+UPDATE table SET value[.path] = expression [, ...] [WHERE condition]
+
+INSERT INTO table (key, value[.path] [, ...])
+    VALUES (expression [, ...]) [, ...]
 ```
 
 Keywords can be written in upper or lower case, and a final `;` is optional.
@@ -569,6 +574,52 @@ says so explicitly. The table and its options are kept.
 
 There is no undo. Everything is deleted in one transaction, so either all of
 it is deleted or nothing is.
+
+### Changing records with a query
+
+`UPDATE` replaces the value, or only some fields of a JSON value:
+
+```sql
+UPDATE people SET value.age = value.age + 1, value.address.city = 'Lugo'
+  WHERE key PREFIX 'p:' AND value.age IS NOT NULL
+```
+
+It first shows how many records would change, with the first one before and
+after, and asks for confirmation. Those that would stay the same do not count.
+There is no undo.
+
+- The expressions see the record as it was before the change.
+- A field that does not exist is added, with the documents it needs. In a list,
+  a number replaces that element, and the next one after the last is added.
+- `null` can be written in a JSON field, but only on purpose. If an expression
+  has no result, because a field is missing or is not a number, the query
+  stops with an error. Skip those records with `WHERE`, or use `COALESCE`.
+- The document is written in the style it had: compact, with spaces or
+  indented. With an unusual style the spaces may change. Repeated names in a
+  document are lost, and numbers with more than about 16 significant decimal
+  digits are rounded.
+- The key cannot be changed: use the record form.
+
+### Adding records with a query
+
+```sql
+INSERT INTO people (key, value) VALUES
+  ('p:100', '{"name": "Uxía", "age": 30}'),
+  ('p:101', '{"name": "Xoán", "age": 41}')
+```
+
+```sql
+INSERT INTO people (key, value.name, value.added)
+  VALUES ('p:102', 'Iria', NOW())
+```
+
+The second form builds the JSON document. If a key already exists, nothing is
+added; in a *dupsort* table it gets another value.
+
+In both queries values are written in the format chosen for the table in the
+*Data* tab, for example as integers of 4 bytes. With `auto` they are texts,
+or native integers if the table declares them. `X'00ff'` always writes those
+bytes. Either everything is written or nothing is.
 
 ### Fast and slow queries
 
