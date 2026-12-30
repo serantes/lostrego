@@ -187,8 +187,9 @@ progress.
 
 LMDB stores bytes and knows nothing about types. The *Key* and *Value* lists
 tell Lostrego how to interpret them; changing them never changes the data. The
-choice is kept for each table while the database is open, and queries use it
-too.
+choice is kept for each table, also for the next time you open the database,
+and queries use it too. It is forgotten when the database leaves the list of
+recent ones.
 
 | Format | Interpretation |
 | --- | --- |
@@ -763,8 +764,8 @@ buttons only work while their tab is visible.
 
 On Linux, in `~/.config/iserantes/lostrego/Lostrego.conf`: the history, the
 last queries, the saved ones, what you choose in *Settings*, the shortcuts you
-have changed, the last backup folder, the size of the window and its panels
-and, if it has to be opened again, the last database.
+have changed, the formats of the tables, the last backup folder, the size of
+the window and its panels and, if it has to be opened again, the last database.
 Nothing is stored in your databases.
 
 Versions up to 0.2.0 used `~/.config/lostrego/Lostrego.conf`. To keep those

@@ -822,6 +822,46 @@ class MainWindow(QMainWindow):
     def save_recent(self, paths):
         """Store the recent databases, up to the configured number."""
         self.settings.setValue('recent', paths[:self.history_size()])
+        self.store_formats(self.saved_formats())
+
+    def saved_formats(self):
+        """Formats of the tables of each database, by its path.
+
+        They are lists of table (``None`` is the main one), format of the key
+        and format of the value.
+        """
+        try:
+            formats = json.loads(self.settings.value('formats', '{}'))
+        except (TypeError, ValueError):
+            return {}
+        return formats if isinstance(formats, dict) else {}
+
+    def store_formats(self, formats):
+        """Store the formats, only for the recent databases."""
+        recent = set(self.recent())
+        self.settings.setValue('formats', json.dumps({
+            path: tables for path, tables in formats.items()
+            if path in recent and tables}))
+
+    def load_codecs(self):
+        """Formats chosen in the past for the open database."""
+        codecs = {}
+        try:
+            for name, *chosen in self.saved_formats().get(self.db_path, []):
+                if len(chosen) == 2 and all(codec in core.CODECS
+                                            for codec in chosen):
+                    codecs[name] = tuple(chosen)
+        except (TypeError, ValueError):
+            pass  # Damaged settings.
+        return codecs
+
+    def set_codecs(self, name, codecs):
+        """Remember the formats of a table; ``None`` forgets them."""
+        self.codecs.pop(name, None)
+        if codecs and codecs != ('auto', 'auto'):
+            self.codecs[name] = codecs
+        self.store_formats(self.saved_formats() | {self.db_path: [
+            [table, *chosen] for table, chosen in self.codecs.items()]})
 
     def edit_settings(self):
         """Change the application settings."""
@@ -902,6 +942,7 @@ class MainWindow(QMainWindow):
         recent = [self.db_path] + [path for path in self.recent()
                                    if path != self.db_path]
         self.save_recent(recent)
+        self.codecs = self.load_codecs()
         self.remember_last()
         self.setWindowTitle(f'{Path(self.db_path).name} — {WINDOW_TITLE}')
         self.write_log(f'Opened {self.db_path}')
@@ -993,6 +1034,11 @@ class MainWindow(QMainWindow):
 
     def select_table(self, name):
         """Show a table from the beginning."""
+        self.prepare_table(name)
+        self.load_page()
+
+    def prepare_table(self, name):
+        """Set the controls for a table: its formats and no filters."""
         self.table = name
         self.positions, self.page_filter = [None], (b'', None)
         codecs = self.codecs.get(name, ('auto', 'auto'))
@@ -1006,7 +1052,6 @@ class MainWindow(QMainWindow):
         self.value_codec.setCurrentText(codecs[1])
         for widget in widgets:
             widget.blockSignals(False)
-        self.load_page()
 
     def table_menu(self, position):
         """Context menu of a table."""
@@ -1047,12 +1092,7 @@ class MainWindow(QMainWindow):
 
     def go_to_table(self, name):
         """Refresh and leave ``name`` selected."""
-        self.table = name
-        self.positions, self.page_filter = [None], (b'', None)
-        for edit in (self.filter, self.value_filter):
-            edit.blockSignals(True)
-            edit.clear()
-            edit.blockSignals(False)
+        self.prepare_table(name)
         self.refresh()
 
     def ask_name(self, title, text):
@@ -1065,6 +1105,13 @@ class MainWindow(QMainWindow):
         """Rename the selected table."""
         name = self.ask_name('Rename table', self.table)
         source = self.table
+
+        def done(_):
+            codecs = self.codecs.get(source)
+            self.set_codecs(source, None)
+            self.set_codecs(name, codecs)
+            self.go_to_table(name)
+
         if name and self.confirm(
                 'Rename table',
                 f'LMDB cannot rename: "{source}" will be copied to "{name}" '
@@ -1073,16 +1120,21 @@ class MainWindow(QMainWindow):
                 '\n\nContinue?'):
             self.submit('Rename table',
                         lambda: self.manager.rename_table(source, name),
-                        lambda _: self.go_to_table(name))
+                        done)
 
     def copy_table(self):
         """Duplicate the selected table."""
         name = self.ask_name('Duplicate table', f'{self.table_label()}_copy')
         source = self.table
+
+        def done(_):
+            self.set_codecs(name, self.codecs.get(source))
+            self.go_to_table(name)
+
         if name:
             self.submit('Duplicate table',
                         lambda: self.manager.copy_table(source, name),
-                        lambda _: self.go_to_table(name))
+                        done)
 
     def clear_table(self):
         """Empty the selected table."""
@@ -1097,13 +1149,18 @@ class MainWindow(QMainWindow):
     def drop_table(self):
         """Drop the selected table."""
         name = self.table
+
+        def done(_):
+            self.set_codecs(name, None)
+            self.go_to_table(None)
+
         if self.confirm('Drop table',
                         f'"{name}" will be dropped with all its records. '
                         'Applications using it will fail. '
                         'Continue?'):
             self.submit('Drop table',
                         lambda: self.manager.drop_table(name),
-                        lambda _: self.go_to_table(None))
+                        done)
 
     # -- Records -----------------------------------------------------------
 
@@ -1194,8 +1251,8 @@ class MainWindow(QMainWindow):
 
     def codec_changed(self):
         """Change how the data is interpreted."""
-        self.codecs[self.table] = (self.key_codec.currentText(),
-                                   self.value_codec.currentText())
+        if self.is_open:
+            self.set_codecs(self.table, self.current_codecs())
         prefix, contains = self.page_filter
         codec = self.value_codec.currentText()
         if contains and contains[1] != codec:

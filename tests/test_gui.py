@@ -1341,3 +1341,77 @@ def test_layout_is_remembered(window):
     other = start(settings)
     assert all(sum(sizes) for sizes in layout(other)[1].values())
     other.close()
+
+
+def test_formats_are_remembered(window, tmp_path, monkeypatch):
+    """The formats of each table are kept for the next time."""
+    app = QApplication.instance()
+    path = str(tmp_path / 'db')
+
+    def reopen():
+        window.close_database()
+        settle(app, window)
+        window.open_database(path)
+        settle(app, window)
+
+    def choose(name, *codecs):
+        window.select_table(name)
+        window.key_codec.setCurrentText(codecs[0])
+        window.value_codec.setCurrentText(codecs[1])
+        settle(app, window)
+
+    choose(None, 'hex', 'utf-8')
+    choose('people', 'utf-8', 'hex')
+    reopen()
+    assert window.table == 'people'
+    assert window.current_codecs() == ('utf-8', 'hex')
+    assert window.data_model.rows[0][1] == b'{"name": "Ana 0"}'.hex()
+    window.select_table(None)
+    assert window.current_codecs() == ('hex', 'utf-8')
+    settle(app, window)
+
+    # They follow the table when it is renamed, duplicated or dropped.
+    window.select_table('people')
+    settle(app, window)
+    for operation, name in ((window.rename_table, 'persons'),
+                            (window.copy_table, 'other')):
+        monkeypatch.setattr(MainWindow, 'ask_name', lambda *_, name=name: name)
+        operation()
+        settle(app, window)
+        assert window.table == name
+        assert window.current_codecs() == ('utf-8', 'hex')
+    window.drop_table()
+    settle(app, window)
+    assert window.current_codecs() == ('hex', 'utf-8')
+    window.submit('Create', lambda: window.manager.create_table('new'),
+                  lambda _: window.go_to_table('new'))
+    settle(app, window)
+    assert window.current_codecs() == ('auto', 'auto')
+    saved = {None: ('hex', 'utf-8'), 'persons': ('utf-8', 'hex')}
+    reopen()
+    assert window.codecs == saved
+
+    # The default ones do not need to be stored.
+    choose(None, 'auto', 'auto')
+    assert window.saved_formats() == {path: [['persons', 'utf-8', 'hex']]}
+    # Without the database in the history, neither its formats.
+    window.settings.setValue('history_size', 0)
+    window.save_recent(window.recent())
+    assert window.saved_formats() == {}
+    assert path not in window.settings.value('formats')
+    assert not window.messages
+
+
+@pytest.mark.parametrize('stored', [
+    'damaged', '[]', '{"PATH": 3}', '{"PATH": [3]}', '{"PATH": [[]]}',
+    '{"PATH": [["people", "auto"]]}', '{"PATH": [["people", "no", "hex"]]}',
+    '{"PATH": [[["a"], "hex", "hex"]]}'])
+def test_damaged_formats(window, tmp_path, stored):
+    """Damaged settings do not prevent opening a database."""
+    app = QApplication.instance()
+    path = str(tmp_path / 'db')
+    window.settings.setValue('formats', stored.replace('PATH', path))
+    window.open_database(path)
+    settle(app, window)
+    assert window.codecs == {} and len(window.page.records) == 10
+    assert not window.messages

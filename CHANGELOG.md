@@ -30,6 +30,9 @@
   keys, and `COUNT(*)` without `WHERE` reads no records.
 - `ORDER BY key` with `LIMIT` only reads the records it needs, and queries do
   not copy the large values they do not use.
+- The formats chosen for each table are remembered, for the recent databases.
+- Fixed: on creating, renaming or duplicating a table, the *Data* tab kept the
+  formats of the previous one, unlike the queries.
 - The size of the window and of its panels is remembered.
 - The records and the results of queries have a context menu to copy keys,
   values and rows, also as JSON. Ctrl+C with several rows copies them all.
