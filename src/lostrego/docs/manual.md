@@ -737,6 +737,29 @@ the latter first has to go through them, but not through the values, to check
 that there are none of other kinds. If some are bytes or JSON, in *reverse_key*
 tables, and with `DESC` in *dupsort* ones, all the records are read.
 
+### Knowing it beforehand
+
+`EXPLAIN` before a query tells how it would be run, without running it:
+
+```sql
+EXPLAIN SELECT key, value.name FROM people
+  WHERE key PREFIX 'p:' AND value.age > 40 ORDER BY value.age
+```
+
+| Step | Meaning |
+| --- | --- |
+| Access | Straight to some keys, a range of keys or the whole table, and why |
+| Prefix, From, To | The range, with the ends included |
+| Records | How many are read at most, out of those in the table |
+| Order | Whether it follows the table or has to sort in memory |
+| Stops | When it can end without reading the rest |
+
+It also works with `DELETE`, `UPDATE` and `INSERT`, which change nothing then,
+so it can be used in read-only mode.
+
+The records of a range have to be counted, so it stops at 200,000 or after half
+a second, and then says *More than*.
+
 ## Backups
 
 ### Making a backup

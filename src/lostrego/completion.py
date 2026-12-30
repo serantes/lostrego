@@ -168,8 +168,16 @@ def is_keyword(token, *words):
     return token.kind == 'keyword' and token.value in words
 
 
+def without_explain(tokens):
+    """Tokens of the query that EXPLAIN is about."""
+    if tokens and tokens[0].text.lower() == 'explain':
+        return tokens[1:]
+    return tokens
+
+
 def expects_table(before):
     """Tell whether a table goes after some tokens."""
+    before = without_explain(before)
     if not before:
         return False
     words = [token.text.lower() for token in before[:3]]
@@ -230,12 +238,14 @@ def suggest_members(word, members):
 
 def suggest_words(context):
     """Fields, names given with AS, functions and keywords."""
-    word = context.word
-    if not context.before:
+    word, before = context.word, without_explain(context.before)
+    if not before:
         names = ['SELECT', 'DELETE FROM', 'INSERT INTO', 'UPDATE']
+        if not context.before:
+            names.append('EXPLAIN')
         fields = []
     else:
-        own = OWN_WORDS.get(context.before[0].text.lower())
+        own = OWN_WORDS.get(before[0].text.lower())
         names = [own, *SYNTAX] if own else SYNTAX
         aliases = [following.value for tokens in (context.before,
                                                   context.after)

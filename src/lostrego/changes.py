@@ -248,6 +248,8 @@ def preview_update(manager, query, codecs=('auto', 'auto'), cancel=None):
 
 def execute_update(manager, query, codecs=('auto', 'auto'), cancel=None):
     """Change the records and return how many."""
+    if query.action != 'update':
+        raise QueryError('It is not an UPDATE')
     with manager.write() as txn:
         records = list(changed_records(manager.env, txn, query, codecs,
                                        cancel))
@@ -281,6 +283,8 @@ def value_format(txn, plan):
 
 def execute_insert(manager, query, codecs=('auto', 'auto'), cancel=None):
     """Add the records and return how many. None can exist already."""
+    if query.action != 'insert':
+        raise QueryError('It is not an INSERT')
     with manager.write() as txn:
         plan = make_plan(manager.env, txn, query, codecs)
         key_codec, value_codec = plan.codecs[0], value_format(txn, plan)

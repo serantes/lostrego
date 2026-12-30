@@ -1721,3 +1721,17 @@ def test_compare(window, tmp_path, monkeypatch):
     assert rows == [f'{key}31']
     dialog.table_view.selectRow(1)
     assert dialog.model.rows == [] and not window.messages
+
+
+def test_explain(window, monkeypatch):
+    """The plan is shown as a result, also in read-only mode."""
+    app = QApplication.instance()
+    monkeypatch.setattr(window, 'readonly', True)
+    window.query_edit.setPlainText('EXPLAIN DELETE FROM people WHERE size > 1')
+    window.run_query()
+    settle(app, window)
+    assert window.query_model.columns == ['Step', 'Detail']
+    assert ['Records', '25 of 25'] in window.query_model.rows
+    assert 'not been run' in window.query_label.text()
+    assert window.export_button.isEnabled() and not window.messages
+    assert len(window.manager.page('people').records) == 25

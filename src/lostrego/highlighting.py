@@ -82,7 +82,9 @@ def read_line(line, state=0):
             position = end
             continue
         word = text.lower()
-        if not action:
+        if not action and word == 'explain':
+            word = 'select'  # A keyword, before the one of the query.
+        elif not action:
             action = ACTIONS.index(word if word in CONTEXTUAL else 'other')
             if word in CONTEXTUAL:
                 word = 'select'  # A keyword like any other here.

@@ -261,7 +261,7 @@ def suggestions(db, text, table='people'):
     ('SELECT * FROM "my|', ['my table']),
     ('SELECT * FROM people|', []),
     ('SEL|', ['SELECT']),
-    ('|', ['SELECT', 'DELETE FROM', 'INSERT INTO', 'UPDATE']),
+    ('|', ['SELECT', 'DELETE FROM', 'INSERT INTO', 'UPDATE', 'EXPLAIN']),
     ('UPDATE |', ['@main', 'people', 'group', 'my table', 'from']),
     ('INSERT INTO peo|', ['people']),
     ('UPDATE people SET value.a|', ['address', 'age']),

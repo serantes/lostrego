@@ -45,7 +45,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import __version__, changes, comparing, completion, core, importing
+from . import (
+    __version__,
+    changes,
+    comparing,
+    completion,
+    core,
+    explaining,
+    importing,
+)
 from . import query as query_language
 from .constants import APP_NAME, MIB, ORGANIZATION, SETTINGS_NAME
 from .dialogs import (
@@ -92,7 +100,8 @@ QUERY_HELP = '''<p><b>Syntax</b></p>
   [LIMIT n [OFFSET n]]
 DELETE FROM table [WHERE condition]
 UPDATE table SET value.path = expression, ... [WHERE condition]
-INSERT INTO table (key, value) VALUES (expression, expression), ...</pre>
+INSERT INTO table (key, value) VALUES (expression, expression), ...
+EXPLAIN query</pre>
 <p><b>DELETE and UPDATE without WHERE affect every record in the
 table.</b></p>
 <p><b>Fields:</b> key, value, size and, if the value is JSON,
@@ -116,7 +125,8 @@ double quotes.</p>
   WHERE key PREFIX 'p:' AND value.age &gt;= 18
   GROUP BY value.city ORDER BY people DESC, "City" LIMIT 50</pre>
 <p>Conditions on key joined with AND, key IN (...) and COUNT(*) without WHERE
-are fast. Anything else scans the whole table.</p>
+are fast. Anything else scans the whole table. EXPLAIN tells how a query would
+be run, without running it.</p>
 <p><b>Ctrl+Space</b> suggests tables, fields and keywords.</p>'''
 
 
@@ -1790,7 +1800,7 @@ class MainWindow(QMainWindow):
             self.query_label.setText(str(exc))
             return
         self.remember_query(self.query_edit.toPlainText())
-        if query.action != 'select' and self.readonly:
+        if self.readonly and query.action not in ('select', 'explain'):
             self.query_label.setText('The database is open read-only')
             return
         codecs = self.codecs.get(query.table, ('auto', 'auto'))
@@ -1814,6 +1824,15 @@ class MainWindow(QMainWindow):
                 self.manager, query, codecs, self.cancel),
                 lambda count: self.changed('INSERT', count, 'added'),
                 self.query_failed)
+            return
+
+        if query.action == 'explain':
+            def explain():
+                result = explaining.explain(self.manager, query.explained,
+                                            codecs, self.cancel)
+                return result, format_result(result, self.cancel)
+
+            self.submit('Query', explain, self.show_plan, self.query_failed)
             return
 
         def work():
@@ -1843,6 +1862,13 @@ class MainWindow(QMainWindow):
         if result.truncated:
             text += ' · there are more; add LIMIT to see them'
         self.query_label.setText(text)
+
+    def show_plan(self, shown):
+        """Show how a query would be run."""
+        self.result, rows = shown
+        self.query_model.load(self.result.columns, rows)
+        self.query_label.setText('This is the plan; the query has not been '
+                                 'run')
 
     def view_row(self):
         """Show the fields of the selected row, without editing them."""

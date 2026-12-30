@@ -30,6 +30,8 @@
   keys, and `COUNT(*)` without `WHERE` reads no records.
 - `ORDER BY key` with `LIMIT` only reads the records it needs, and queries do
   not copy the large values they do not use.
+- `EXPLAIN`, before any query, tells which keys it would read and whether it
+  would have to sort, without running it.
 - The queries are shown with colors for keywords, functions, fields, texts,
   numbers and comments.
 - *Compare with a backup…*, in the *Database* menu, shows the records added,

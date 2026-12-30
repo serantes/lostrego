@@ -11,8 +11,10 @@ Grammar::
     UPDATE table SET value[.path] = expression [, ...] [WHERE condition]
     INSERT INTO table (key, value[.path] [, ...])
         VALUES (expression [, ...]) [, ...]
+    EXPLAIN query
 
-UPDATE and INSERT are run by :mod:`lostrego.changes`.
+UPDATE and INSERT are run by :mod:`lostrego.changes`, and EXPLAIN by
+:mod:`lostrego.explaining`.
 
 Fields: ``key``, ``value``, ``size`` (bytes in the value) and, if the value
 is JSON, paths such as ``value.customer.name`` or ``value.lines.0.price``.
@@ -160,6 +162,7 @@ class Query:
     offset: int = 0
     targets: list = field(default_factory=list)  # Fields that are written.
     rows: list = field(default_factory=list)  # Expressions for the targets.
+    explained: object = None  # Query that EXPLAIN is about.
 
 
 @dataclass
@@ -260,6 +263,11 @@ class Parser:
 
     def parse(self):
         """Parse the whole query."""
+        if self.accept_word('explain'):
+            query = self.parse()
+            if query.action == 'explain':
+                raise QueryError('EXPLAIN cannot explain itself')
+            return Query('explain', query.table, explained=query)
         if self.accept('delete'):
             query = Query('delete')
             self.expect('from')
@@ -1026,6 +1034,12 @@ class Plan:
     limits: KeyRange
     points: list | None
 
+    @property
+    def narrowed(self):
+        """Tell whether only a part of the table is read."""
+        return bool(self.points or self.limits.lower or self.limits.prefix
+                    or self.limits.upper is not None)
+
     def records(self, cursor, backward=False):
         """Yield the records in the order of the table, or the opposite."""
         if self.points:
@@ -1056,9 +1070,7 @@ def make_plan(env, txn, query, codecs):
 def scan(env, txn, query, codecs, stats, cancel=None, backward=False):
     """Yield the rows that satisfy the condition of ``query``."""
     plan = make_plan(env, txn, query, codecs)
-    limits = plan.limits
-    stats.ranged = bool(plan.points or limits.lower or limits.prefix
-                        or limits.upper is not None)
+    stats.ranged = plan.narrowed
     context = (*plan.codecs, plan.flags)
     with txn.cursor(plan.database) as cursor:
         for key, value in plan.records(cursor, backward):
@@ -1150,19 +1162,25 @@ def only_text_keys(txn, plan, cancel):
     return True
 
 
-def first_by_key(env, txn, query, codecs, result, cancel, wanted):
-    """First rows of a query sorted by key, without reading the others.
+@dataclass
+class TableOrder:
+    """How to follow the order of the table for ``ORDER BY key``."""
 
-    Return ``None`` if the order of the table is not that of ``ORDER BY``,
-    which compares decoded keys: numbers, then texts, then bytes, then JSON.
-    Each kind is in the order of the table, except JSON, but they may be
+    backward: bool
+    texts: bool  # Only if the keys are texts, which has to be checked.
+
+
+def table_order(txn, plan, query):
+    """Tell how the order of the table can be that of ``ORDER BY``, if so.
+
+    ``ORDER BY`` compares decoded keys: numbers, then texts, then bytes, then
+    JSON. Each kind is in the order of the table, except JSON, but they may be
     mixed.
     """
     order = query.order
     if (not order or order[0].node != Node('field', 'key') or query.grouped
             or query.distinct):
         return None
-    plan = make_plan(env, txn, query, codecs)
     flags, codec, backward = plan.flags, plan.codecs[0], order[0].descending
     if flags['reverse_key'] or (
             flags['dupsort'] and (backward or len(order) > 1)):
@@ -1176,6 +1194,19 @@ def first_by_key(env, txn, query, codecs, result, cancel, wanted):
             return None
     elif not texts and codec != 'hex':
         return None
+    return TableOrder(backward, texts)
+
+
+def first_by_key(env, txn, query, codecs, result, cancel, wanted):
+    """First rows of a query sorted by key, without reading the others.
+
+    Return ``None`` if the order of the table is not that of ``ORDER BY``.
+    """
+    plan = make_plan(env, txn, query, codecs)
+    order = table_order(txn, plan, query)
+    if order is None:
+        return None
+    texts, backward = order.texts, order.backward
     if texts and backward and not only_text_keys(txn, plan, cancel):
         return None
     selected, mixed = [], False
@@ -1245,6 +1276,8 @@ def execute(manager, query, codecs=('auto', 'auto'), cancel=None,
 def execute_delete(manager, query, codecs=('auto', 'auto'), cancel=None,
                    dry_run=False):
     """Delete whatever matches; ``dry_run`` only counts it."""
+    if query.action != 'delete':
+        raise QueryError('It is not a DELETE')
     stats = Result([], [])
     if query.where is None and query.table is not None:
         # The whole table: no need to read the records. The main table does
