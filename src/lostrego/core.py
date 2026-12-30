@@ -977,9 +977,20 @@ class LmdbManager:
         also drops the ones missing from it and ``merge`` only adds or
         updates records.
         """
+        with self.backup_tables(source) as tables:
+            return self._restore(tables, mode)
+
+    @contextmanager
+    def backup_tables(self, source):
+        """Open a backup or a dump to read its tables.
+
+        It gives ``(name, options, records)`` for each one. The records have
+        to be read before going on to the next one.
+        """
         if is_dump(source):
             with open(source, 'rb') as handle:
-                return self._restore(read_dump(handle), mode)
+                yield read_dump(handle)
+            return
         path, subdir = normalize_path(source)
         if not data_file(path, subdir).is_file():
             raise ManagerError(f'There is no valid backup at {source}')
@@ -987,10 +998,9 @@ class LmdbManager:
                 data_file(self.path, self.subdir)):
             raise ManagerError('The backup and the open database are the same')
         with open_source(path, subdir) as env, env.begin() as txn:
-            tables = ((name, table_flags(open_table(env, txn, name), txn),
-                       iter_records(env, txn, name))
-                      for name in [None, *table_names(env, txn)])
-            return self._restore(tables, mode)
+            yield ((name, table_flags(open_table(env, txn, name), txn),
+                    iter_records(env, txn, name))
+                   for name in [None, *table_names(env, txn)])
 
     def _restore(self, tables, mode):
         seen, total = set(), 0

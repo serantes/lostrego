@@ -5,6 +5,7 @@ import re
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFontDatabase, QKeySequence
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -21,16 +22,26 @@ from PySide6.QtWidgets import (
     QRadioButton,
     QScrollArea,
     QSpinBox,
+    QSplitter,
     QVBoxLayout,
     QWidget,
 )
 
 from . import core, importing
 from .changes import shorten
+from .comparing import ADDED, CHANGED, REMOVED
 from .constants import MIB
 from .formats import DOCUMENT_CODECS
-from .widgets import JSON_FORMATTED, TextEdit, make_button, make_codec_combo
+from .widgets import (
+    JSON_FORMATTED,
+    GridModel,
+    TextEdit,
+    make_button,
+    make_codec_combo,
+    make_grid,
+)
 
+COUNTED = (ADDED, REMOVED, CHANGED)
 MAX_LINE_CHARS = 80  # Longer texts get a multi-line field.
 # Characters that the editor always turns into line breaks.
 PARAGRAPH_RE = re.compile('[\u2029\ufdd0\ufdd1]')
@@ -601,7 +612,114 @@ class SavedQueryDialog(FormDialog):
         return self.name.text().strip(), self.query.toPlainText().strip()
 
 
-class RestoreDialog(FormDialog):
+class SourceDialog(FormDialog):
+    """Ask for a backup or a dump."""
+
+    def __init__(self, title, folder='', parent=None):
+        """Create the dialog.
+
+        Args:
+            title: Title of the window.
+            folder: Where to start looking for the backup.
+            parent: Parent widget.
+        """
+        super().__init__(title, parent)
+        self.folder = folder
+        self.source = self.add_path('Backup', self.browse_file)
+        self.source.setPlaceholderText('Folder, LMDB file or dump')
+        self.form.addRow('', make_button('Browse folder…',
+                                         self.browse_folder))
+
+    def browse_file(self, edit):
+        """Choose a file."""
+        path, _ = QFileDialog.getOpenFileName(self, 'Backup',
+                                              edit.text() or self.folder)
+        if path:
+            edit.setText(path)
+
+    def browse_folder(self):
+        """Choose a folder."""
+        path = QFileDialog.getExistingDirectory(
+            self, 'Backup', self.source.text() or self.folder)
+        if path:
+            self.source.setText(path)
+
+    def problem(self):
+        """Require a backup."""
+        return (None if self.source.text().strip()
+                else 'Enter the path of the backup.')
+
+
+class CompareDialog(QDialog):
+    """Differences between the database and a backup."""
+
+    def __init__(self, source, tables, parent=None):
+        """Create the dialog.
+
+        Args:
+            source: Path of the backup.
+            tables: ``(TableDiff, rows)`` pairs, with the texts to show.
+            parent: Parent widget.
+        """
+        super().__init__(parent)
+        self.setWindowTitle('Compare with a backup')
+        self.resize(900, 600)
+        self.tables = tables
+        self.table_model, self.model = GridModel(self), GridModel(self)
+        self.table_model.load(
+            ['Table', *COUNTED, 'Equal', 'Notes'],
+            [[diff.label, *(f'{diff.counts[kind]:n}' for kind in COUNTED),
+              f'{diff.same:n}', diff.status or (
+                  '' if diff.total else 'Identical')]
+             for diff, _ in tables])
+        self.table_view = make_grid(self.table_model)
+        self.view = make_grid(self.model)
+        self.note = QLabel()
+        for view in (self.table_view, self.view):
+            view.horizontalHeader().setDefaultSectionSize(110)
+        self.table_view.setColumnWidth(0, 220)
+        self.table_view.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection)
+        self.table_view.selectionModel().selectionChanged.connect(
+            lambda *_: self.show_table())
+        self.view.doubleClicked.connect(
+            lambda index: self.show_change(index.row()))
+        self.view.setToolTip('Double click to see it whole')
+        splitter = QSplitter(Qt.Orientation.Vertical)
+        splitter.addWidget(self.table_view)
+        splitter.addWidget(self.view)
+        splitter.setSizes([200, 400])
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addWidget(RowDialog.label(f'Backup: {source}'))
+        layout.addWidget(QLabel('Changes in the database since the backup:'))
+        layout.addWidget(splitter, 1)
+        layout.addWidget(self.note)
+        layout.addWidget(buttons)
+        self.table_view.selectRow(next(
+            (row for row, (diff, _) in enumerate(tables) if diff.total), 0))
+
+    def show_table(self):
+        """Show the differences of the selected table."""
+        chosen = self.table_view.chosen_rows()
+        if not chosen:
+            return
+        diff, rows = self.tables[chosen[0]]
+        self.model.load(['Change', 'Key', 'In the backup',
+                         'In the database'], rows)
+        for column, width in ((1, 180), (2, 280)):
+            self.view.setColumnWidth(column, width)
+        self.note.setText(
+            f'Showing {len(rows):n} of {diff.total:n} differences'
+            if len(rows) < diff.total else f'{diff.total:n} differences')
+
+    def show_change(self, row):
+        """Show a difference whole."""
+        RowDialog(self.model.columns, self.model.rows[row], self).exec()
+
+
+class RestoreDialog(SourceDialog):
     """Restore options."""
 
     MODES = {
@@ -614,11 +732,7 @@ class RestoreDialog(FormDialog):
     }
 
     def __init__(self, can_restore_here, parent=None):
-        super().__init__('Restore', parent)
-        self.source = self.add_path('Backup', self.browse_file)
-        self.source.setPlaceholderText('Folder, LMDB file or dump')
-        folder = make_button('Browse folder…', self.browse_folder)
-        self.form.addRow('', folder)
+        super().__init__('Restore', parent=parent)
         self.here = QRadioButton('Into the open database')
         self.here.setToolTip('Done in a single transaction: other '
                              'applications keep working')
@@ -645,19 +759,6 @@ class RestoreDialog(FormDialog):
         self.safety.setEnabled(self.here.isChecked())
         self.target.setEnabled(not self.here.isChecked())
 
-    def browse_file(self, edit):
-        """Choose a file."""
-        path, _ = QFileDialog.getOpenFileName(self, 'Backup', edit.text())
-        if path:
-            edit.setText(path)
-
-    def browse_folder(self):
-        """Choose a folder."""
-        path = QFileDialog.getExistingDirectory(self, 'Backup',
-                                                self.source.text())
-        if path:
-            self.source.setText(path)
-
     def browse_target(self, edit):
         """Choose the new path."""
         path, _ = QFileDialog.getSaveFileName(self, 'New path',
@@ -667,8 +768,8 @@ class RestoreDialog(FormDialog):
 
     def problem(self):
         """Require the necessary paths."""
-        if not self.source.text().strip():
-            return 'Enter the backup you want to restore.'
+        if problem := super().problem():
+            return problem
         if self.elsewhere.isChecked() and not self.target.text().strip():
             return 'Enter the new path.'
         return None

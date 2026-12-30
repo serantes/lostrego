@@ -24,6 +24,7 @@ from lostrego import query as query_language
 from lostrego.app import parse_args
 from lostrego.constants import ICON_PATH, MIB
 from lostrego.dialogs import (
+    CompareDialog,
     GoToDialog,
     ImportDialog,
     RecordDialog,
@@ -32,6 +33,7 @@ from lostrego.dialogs import (
     SavedQueryDialog,
     SettingsDialog,
     ShortcutsDialog,
+    SourceDialog,
 )
 from lostrego.main_window import MainWindow
 
@@ -199,7 +201,8 @@ def test_menus(window):
     assert list(menus) == ['File', 'Database', 'Settings', 'Help']
     assert menus['File'] == ['Open folder…', 'Open file…', 'New…', 'Close',
                              '', 'Quit']
-    assert menus['Database'] == ['Refresh', 'Backup…', 'Restore…']
+    assert menus['Database'] == [
+        'Refresh', 'Backup…', 'Restore…', 'Compare with a backup…']
     assert menus['Settings'] == ['Settings…', 'Keyboard shortcuts…']
 
 
@@ -1674,3 +1677,47 @@ def test_go_to_dialog():
         assert (dialog.problem() is None if problem is None
                 else problem in dialog.problem())
     assert dialog.key() == (7).to_bytes(8) and app is not None
+
+
+def test_compare(window, tmp_path, monkeypatch):
+    """From the menu to the differences, in the format of the table."""
+    app = QApplication.instance()
+    source = window.manager.backup(tmp_path / 'backups')
+    shown, rows = [], []
+    monkeypatch.setattr(RowDialog, 'exec',
+                        lambda dialog: rows.append(dialog.edits[1].text()))
+
+    def accept(dialog):
+        assert dialog.problem()
+        dialog.source.setText(str(source))
+        return dialog.problem() is None
+
+    def show(dialog):
+        shown.append(dialog)
+
+    monkeypatch.setattr(SourceDialog, 'exec', accept)
+    monkeypatch.setattr(CompareDialog, 'exec', show)
+    window.actions_map['compare'].trigger()
+    settle(app, window)
+    assert not shown and 'identical' in window.messages.pop()
+    window.manager.save_record('people', b'p:000', b'<b>new</b>', force=True)
+    window.manager.delete_records('people', [window.page.records[1]])
+    window.manager.create_table('empty')
+    window.key_codec.setCurrentText('hex')
+    settle(app, window)
+    window.actions_map['compare'].trigger()
+    settle(app, window)
+    dialog, = shown
+    assert dialog.table_model.rows == [
+        ['@main', '0', '0', '0', '0', 'Identical'],
+        ['empty', '0', '0', '0', '0', 'Not in the backup'],
+        ['people', '0', '1', '1', '23', '']]
+    key = b'p:00'.hex()
+    assert dialog.model.rows == [
+        ['Changed', f'{key}30', '{"name": "Ana 0"}', '<b>new</b>'],
+        ['Removed', f'{key}31', '{"name": "Ana 1"}', '']]
+    assert dialog.note.text() == '2 differences'
+    dialog.show_change(1)
+    assert rows == [f'{key}31']
+    dialog.table_view.selectRow(1)
+    assert dialog.model.rows == [] and not window.messages

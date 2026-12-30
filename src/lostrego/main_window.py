@@ -45,10 +45,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import __version__, changes, completion, core, importing
+from . import __version__, changes, comparing, completion, core, importing
 from . import query as query_language
 from .constants import APP_NAME, MIB, ORGANIZATION, SETTINGS_NAME
 from .dialogs import (
+    CompareDialog,
     CreateDialog,
     GoToDialog,
     ImportDialog,
@@ -58,6 +59,7 @@ from .dialogs import (
     SavedQueryDialog,
     SettingsDialog,
     ShortcutsDialog,
+    SourceDialog,
     TableDialog,
 )
 from .editor import QueryEdit
@@ -244,6 +246,9 @@ class MainWindow(QMainWindow):
             bar.addAction(action)
             menu.addAction(action)
             self.actions_map[name] = action
+        # Only in the menu: the toolbar would force a wide window.
+        self.actions_map['compare'] = menu.addAction(
+            'Compare with a backup…', self.compare)
         file_menu.addSeparator()
         quit_action = file_menu.addAction('Quit', self.close)
         quit_action.setShortcut('Ctrl+Q')
@@ -771,7 +776,7 @@ class MainWindow(QMainWindow):
         ready = self.is_open and not busy
         writable = ready and not self.readonly
         selected = len(self.selected_rows())
-        for name in ('close', 'refresh', 'backup'):
+        for name in ('close', 'refresh', 'backup', 'compare'):
             self.actions_map[name].setEnabled(ready)
         for name in ('open', 'open_file', 'create', 'restore'):
             self.actions_map[name].setEnabled(not busy)
@@ -1955,6 +1960,37 @@ class MainWindow(QMainWindow):
             self.submit('Dump', lambda: self.manager.dump(
                 path, names, cancel), lambda total: self.write_log(
                     f'{total} records dumped to {path}'), cancel=cancel)
+
+    def compare(self):
+        """Compare the database with a backup or a dump."""
+        dialog = SourceDialog(
+            'Compare with a backup',
+            self.settings.value('backup_folder', self.last_folder()), self)
+        if not dialog.exec():
+            return
+        source, cancel = dialog.source.text().strip(), threading.Event()
+        codecs = dict(self.codecs)
+
+        def work():
+            return [(diff, comparing.format_changes(
+                diff, codecs.get(diff.name, ('auto', 'auto')), cancel))
+                for diff in comparing.compare(self.manager, source, cancel)]
+
+        self.submit('Compare', work,
+                    lambda tables: self.compared(source, tables),
+                    cancel=cancel)
+
+    def compared(self, source, tables):
+        """The comparison has finished."""
+        different = sum(not diff.equal for diff, _ in tables)
+        if different:
+            self.write_log(f'Compared with {source}: {different} tables with '
+                           'differences')
+            CompareDialog(source, tables, self).exec()
+        else:
+            text = f'The database is identical to {source}'
+            self.write_log(text)
+            QMessageBox.information(self, 'Compare', text)
 
     def restore(self):
         """Restore a backup or a dump."""

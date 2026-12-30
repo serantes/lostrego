@@ -99,9 +99,10 @@ file system is mounted read-only.
 ## The main window
 
 - **Menus**: *File* opens, creates and closes databases, and quits the
-  program; *Database* refreshes, backs up and restores; *Settings* has the
+  program; *Database* refreshes, backs up, restores and compares; *Settings* has the
   settings and the keyboard shortcuts; and *Help* has this manual.
-- **Toolbar**: the actions of the *File* and *Database* menus, except *Quit*.
+- **Toolbar**: the actions of the *File* and *Database* menus, except *Quit* and
+  *Compare with a backup…*.
 - **Table list**, on the left: every table with its number of records. The
   first one, `@main`, is the [main table](#tables-and-the-main-table).
 - **Tabs**: *Data*, *Query* and *Maintenance*.
@@ -778,6 +779,35 @@ merge mode, and always for `@main`, the options must match.
 **To a new path.** It creates a new database and offers to open it. If a dump
 does not fit in the maximum size it declares, the new database gets a larger
 one.
+
+### Comparing with a backup
+
+*Database > Compare with a backup…* shows what has changed in the database
+since a backup, for example before restoring it. It accepts the same as
+*Restore…*, also in read-only mode, and changes nothing.
+
+The upper list has the tables, with the number of records of each kind, and the
+lower one the differences of the selected table:
+
+| Change | Meaning |
+| --- | --- |
+| Added | It is in the database but not in the backup |
+| Removed | It is in the backup but not in the database |
+| Changed | The key is in both, with another value |
+
+In a *dupsort* table each value counts on its own, so a different value is one
+removed and one added. Up to 1000 differences of each table are shown, in the
+format chosen for it, or fewer if they take more than 64 MiB; all of them are
+counted. A double click shows one whole, and Ctrl+C copies the selected ones.
+
+A table missing from one of the sides is compared as if it were empty there. If
+the options of a table are different, its records are not compared. Neither can
+a dump whose records are not in the order of the table, as when it comes from a
+machine with another byte order: restore it to a new path and compare with that.
+
+The whole database is read in a single transaction, which can be cancelled.
+Meanwhile the other applications can write, but
+[the file may grow](#readers-and-the-growing-file).
 
 ## Maintenance tab
 
