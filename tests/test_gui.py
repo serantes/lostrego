@@ -24,6 +24,7 @@ from lostrego import query as query_language
 from lostrego.app import parse_args
 from lostrego.constants import ICON_PATH, MIB
 from lostrego.dialogs import (
+    GoToDialog,
     ImportDialog,
     RecordDialog,
     RestoreDialog,
@@ -1591,3 +1592,85 @@ def test_prefix_with_new_formats(window):
     window.filter.setText('2026')
     window.apply_filter()
     assert 'does not apply' in window.messages[-1]
+
+
+def test_moving_through_pages(window, monkeypatch):
+    """Both ends, a key, and back from them."""
+    app = QApplication.instance()
+    typed = []
+
+    def accept(dialog):
+        dialog.edit.setText(typed.pop())
+        return dialog.problem() is None
+
+    def move(button, key=None):
+        typed[:] = [key]
+        assert button.isEnabled()
+        button.click()
+        settle(app, window)
+        rows = [row[0] for row in window.data_model.rows]
+        return rows[0], rows[-1], window.page_label.text()
+
+    monkeypatch.setattr(GoToDialog, 'exec', accept)
+    buttons = [window.first_button, window.previous_button,
+               window.next_button, window.last_button]
+
+    def enabled():
+        return [button.isEnabled() for button in buttons]
+
+    assert enabled() == [False, False, True, True]
+    assert move(window.last_button) == ('p:015', 'p:024', '10 records')
+    assert enabled() == [True, True, False, False]
+    window.refresh()
+    settle(app, window)
+    assert window.data_model.rows[0][0] == 'p:015'
+    assert move(window.previous_button)[:2] == ('p:005', 'p:014')
+    assert move(window.next_button)[:2] == ('p:015', 'p:024')
+    assert move(window.previous_button)[:2] == ('p:005', 'p:014')
+    # There are not ten before: it is the first page, complete.
+    assert move(window.previous_button) == ('p:000', 'p:009',
+                                            'Page 1 · 10 records')
+    assert enabled() == [False, False, True, True]
+
+    assert move(window.goto_button, 'p:012')[0] == 'p:012'
+    assert window.selected_rows() == [0]
+    assert move(window.next_button)[0] == 'p:022'
+    assert move(window.previous_button)[0] == 'p:012'
+    assert move(window.previous_button)[0] == 'p:002'
+    assert window.change_label.text() == ''
+    assert move(window.goto_button, 'p:0125')[0] == 'p:013'
+    assert window.change_label.text().startswith('Key not found')
+    assert window.selected_rows() == []
+    assert move(window.goto_button, 'z')[1] == 'p:024'
+    assert window.change_label.text().startswith('There are no keys')
+    assert move(window.first_button)[2] == 'Page 1 · 10 records'
+    assert window.change_label.text() == ''
+    assert move(window.goto_button, 'p:000')[2] == 'Page 1 · 10 records'
+    assert window.selected_rows() == [0]
+
+    window.filter.setText('p:01')
+    window.apply_filter()
+    settle(app, window)
+    assert enabled() == [False] * 4
+    assert move(window.goto_button, 'p:015')[:2] == ('p:015', 'p:019')
+    assert move(window.goto_button, 'p:02')[1] == 'p:019'
+    assert window.change_label.text().startswith('There are no keys')
+    window.filter.setText('nothing')
+    window.apply_filter()
+    settle(app, window)
+    assert not window.goto_button.isEnabled()
+    assert not window.messages
+
+
+def test_go_to_dialog():
+    """The key has to fit the format and the table."""
+    app = QApplication.instance() or QApplication([])
+    dialog = GoToDialog('u32-be', 8)
+    for codec, text, problem in (
+            ('u32-be', 'x', 'not valid as u32-be'), ('utf-8', '', 'empty'),
+            ('u32-be', '7', 'have 8 bytes, not 4'), ('u64-be', '7', None)):
+        dialog.combo.setCurrentText(codec)
+        dialog.edit.setText(text)
+        assert (dialog.problem() is None if problem is None
+                else problem in dialog.problem())
+    assert dialog.key() == (7).to_bytes(8) and app is not None

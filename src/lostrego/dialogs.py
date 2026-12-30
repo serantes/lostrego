@@ -342,6 +342,48 @@ class RecordDialog(FormDialog):
         return self.encoded('key'), self.encoded('value')
 
 
+class GoToDialog(FormDialog):
+    """Ask for a key of the table."""
+
+    def __init__(self, codec, size=None, parent=None):
+        """Create the dialog.
+
+        Args:
+            codec: Format proposed for the key.
+            size: Size of the keys, if they all have to be equal.
+            parent: Parent widget.
+        """
+        super().__init__('Go to key', parent)
+        self.size = size
+        self.combo = make_codec_combo(codec, include_auto=False)
+        self.edit = QLineEdit()
+        self.edit.setFont(QFontDatabase.systemFont(
+            QFontDatabase.SystemFont.FixedFont))
+        self.edit.setPlaceholderText(
+            'If it does not exist, the next one is shown')
+        self.form.addRow('Format', self.combo)
+        self.form.addRow('Key', self.edit)
+        self.edit.setFocus()
+
+    def key(self):
+        """Bytes of the key (raises ``ValueError``)."""
+        return core.encode(self.edit.text(), self.combo.currentText())
+
+    def problem(self):
+        """Check that the key fits its format and the table."""
+        try:
+            raw = self.key()
+        except ValueError as exc:
+            return f'The key is not valid as {self.combo.currentText()}: ' \
+                   f'{exc}'
+        if not raw:
+            return 'The key cannot be empty.'
+        if self.size and len(raw) != self.size:
+            return f'The keys of this table have {self.size} bytes, not ' \
+                   f'{len(raw)}. Choose another format.'
+        return None
+
+
 class RowDialog(QDialog):
     """Read-only view of the fields in a row of a query result."""
 

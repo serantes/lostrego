@@ -30,6 +30,8 @@
   keys, and `COUNT(*)` without `WHERE` reads no records.
 - `ORDER BY key` with `LIMIT` only reads the records it needs, and queries do
   not copy the large values they do not use.
+- *Go to key…* (Ctrl+G) and buttons for the first and last page in the *Data*
+  tab.
 - New formats for keys and values: integers with sign, floating point numbers,
   Unix dates, UUID, MessagePack, and text or JSON compressed with zlib, gzip or
   Zstandard.

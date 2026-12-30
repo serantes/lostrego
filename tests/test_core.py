@@ -157,6 +157,81 @@ def test_page_survives_deleted_position(db):
     assert page.records[0] == (b'b', b'0001')
 
 
+@pytest.mark.parametrize('limit', [1, 7, 97, 1200, 5000])
+def test_pages_backward(db, limit):
+    """Going back from the end gives every record, whatever the table."""
+    db.create_table('reverse', reverse_key=True)
+    with db.write() as txn:
+        table = core.open_table(db.env, txn, 'reverse')
+        for index in range(100):
+            txn.put(b'%d-%d' % (index % 3, index), b'x', db=table)
+    content = snapshot(db)
+    cases = [(name, {}) for name in content] + [
+        ('people', {'prefix': b'p:0001'}), ('people', {'prefix': b'zz'}),
+        ('people', {'contains': ('Person 11', 'auto')}),
+        ('reverse', {'prefix': b'1-'}), ('tags', {'prefix': b'a'}),
+        (None, {'prefix': b'd'})]
+    for name, options in cases:
+        if limit == 1 and not options and name != 'reverse':
+            continue  # Slow, and not different.
+        expected = all_pages(db, name, limit=5000, **options)
+        if name not in ('reverse', None) and not options:
+            assert expected == content[name][1]
+        found, page = [], db.page(name, core.Before(), limit=limit, **options)
+        assert page.next_pos is None
+        assert page.records == expected[-limit:]
+        while page.start is not None:
+            assert len(page.records) == limit
+            found = page.records + found
+            last = page.start
+            page = db.page(name, core.Before(last), limit=limit, **options)
+        # The first page is complete, so it may repeat records.
+        assert page.records == expected[:limit]
+        rest = len(expected) - len(found)
+        assert 0 <= rest <= limit and expected[:rest] + found == expected
+
+
+def test_page_from_a_key(db):
+    """Pages start at a key or at the next one."""
+    def first(name, key, **options):
+        page = db.page(name, (key, None), limit=3, **options)
+        return page.records and page.records[0], page.start is None
+
+    assert first('people', b'p:00500')[0][0] == b'p:00500'
+    assert first('people', b'p:005')[0][0] == b'p:00500'
+    assert first('tags', b'b') == ((b'b', b'0000'), False)
+    assert first('numbers', (7).to_bytes(8, sys.byteorder))[0][1] == b'n7'
+    # The beginning is the first page, although it has a position.
+    assert first('people', b'a')[1] and first('people', b'p:00000')[1]
+    assert not first('people', b'p:00001')[1]
+    assert first('people', b'z') == ([], False)
+    assert first('people', b'p' * 5000) == ([], False)
+    # With a prefix, only its keys count.
+    options = {'prefix': b'p:001'}
+    assert first('people', b'a', **options)[0][0] == b'p:00100'
+    assert first('people', b'p:00100', **options)[1]
+    assert not first('people', b'p:00101', **options)[1]
+    assert first('people', b'p:002', **options)[0] == []
+
+
+def test_last_page_with_large_values(db):
+    """The last page ends in the last record, even if it is cut by size."""
+    db.create_table('large')
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(core, 'MAX_PAGE_BYTES', 1000)
+        for index in range(9):
+            db.save_record('large', b'%d' % index, b'x' * 400)
+        page = db.page('large', core.Before())
+        assert [key for key, _ in page.records] == [b'7', b'8']
+        assert page.next_pos is None
+        db.save_record('large', b'9', b'x' * 2000)
+        page = db.page('large', core.Before())
+        assert [key for key, _ in page.records] == [b'9']
+        # One may be repeated, but none is skipped.
+        page = db.page('large', core.Before(page.start))
+        assert [key for key, _ in page.records] == [b'7', b'8', b'9']
+
+
 def test_table_operations(db):
     """Create, copy, rename, empty and drop."""
     before = snapshot(db)

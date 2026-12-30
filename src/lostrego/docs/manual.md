@@ -190,12 +190,25 @@ it is.
 
 ### Browsing
 
-Records are shown in key order, a page at a time, with *Previous* and *Next*.
-A page ends earlier than usual if it exceeds 64 MiB. Cells show at most 300
+Records are shown in key order, a page at a time. The arrows at the
+bottom go to the first, previous, next and last page; the last one is as quick
+as the first. A page ends earlier than usual if it exceeds 64 MiB. Cells show at most 300
 characters; hover for more, or open the record.
 
 No transaction stays open between pages. If another application adds or
 deletes records meanwhile, the next page reflects it.
+
+*Go to key…* (Ctrl+G) asks for a key and shows the page that starts with it,
+selected. If it does not exist, the page starts with the one that follows; if
+none does, the last page is shown. The status bar tells you so. Type the key in the format of the list,
+which can be other than that of the table. A date without its time, or the
+beginning of a text, is enough to get near. In a *reverse_key* table, what
+follows is in the order of that table.
+
+After going to a key or to the last page, the number of the page is not shown:
+finding it out would require counting all the records before. Going back works
+as usual. With a filter, these buttons move among the records that meet it, and
+with one on the value they may have to read the whole table.
 
 ### Filters
 
@@ -863,6 +876,7 @@ in the original ones:
 | F5 | Refresh |
 | F9, Ctrl+Enter | Run query |
 | Ctrl+S | Save query |
+| Ctrl+G | Go to key |
 | Ctrl+Space | Suggest names |
 | F1 | This manual |
 

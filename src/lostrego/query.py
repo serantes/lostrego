@@ -53,6 +53,7 @@ from .core import (
     MAIN_LABEL,
     NATIVE_SUFFIX,
     CancelledError,
+    after_prefix,
     clear_table,
     decode,
     encode,
@@ -992,12 +993,6 @@ def records_between(cursor, limits, flags):
             break
         yield key, cursor.value()
         found = cursor.next()
-
-
-def after_prefix(prefix):
-    """First key after those with a prefix; ``None`` if there cannot be."""
-    prefix = prefix.rstrip(b'\xff')
-    return prefix[:-1] + bytes([prefix[-1] + 1]) if prefix else None
 
 
 def records_backward(cursor, limits, flags):

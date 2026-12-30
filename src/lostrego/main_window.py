@@ -50,6 +50,7 @@ from . import query as query_language
 from .constants import APP_NAME, MIB, ORGANIZATION, SETTINGS_NAME
 from .dialogs import (
     CreateDialog,
+    GoToDialog,
     ImportDialog,
     RecordDialog,
     RestoreDialog,
@@ -76,6 +77,9 @@ WINDOW_TITLE = f'{APP_NAME} {__version__}'
 DEFAULT_HISTORY_SIZE = 15
 MAX_RECENT_QUERIES = 50
 SLOW_JOB_SECONDS = 1.0
+# What to show on arriving at a page, besides the key that was looked for.
+LAST_PAGE = 'last'
+PAST_THE_END = 'past'  # Also the last one, but looking for a key.
 MISSING_FILE = '● The data file no longer exists'
 
 QUERY_HELP = '''<p><b>Syntax</b></p>
@@ -178,6 +182,7 @@ class MainWindow(QMainWindow):
         self.page = None
         self.positions = [None]
         self.page_filter = (b'', None)
+        self.arrival = None  # What :meth:`arrive` has to do.
         self.page_cancel = threading.Event()
         self.page_loading = False
         self.codecs = {}
@@ -359,16 +364,32 @@ class MainWindow(QMainWindow):
         self.add_button = make_button('Add…', self.add_record)
         self.edit_button = make_button('Edit…', self.edit_record)
         self.delete_button = make_button('Delete', self.delete_records)
-        self.previous_button = make_button('◀ Previous', self.previous_page)
-        self.next_button = make_button('Next ▶', self.next_page)
+        icons = QStyle.StandardPixmap
+        self.goto_button = make_button('Go to key…', self.go_to_key)
+        self.first_button, self.previous_button, self.next_button, \
+            self.last_button = (
+                make_icon_button(f'go-{name}', fallback, text, slot)
+                for name, fallback, text, slot in (
+                    ('first', icons.SP_MediaSkipBackward, 'First page',
+                     self.first_page),
+                    ('previous', icons.SP_ArrowBack, 'Previous page',
+                     self.previous_page),
+                    ('next', icons.SP_ArrowForward, 'Next page',
+                     self.next_page),
+                    ('last', icons.SP_MediaSkipForward, 'Last page',
+                     self.last_page)))
         self.page_label = QLabel()
+        self.page_label.setAlignment(Qt.AlignmentFlag.AlignRight
+                                     | Qt.AlignmentFlag.AlignVCenter)
+        self.page_label.setTextFormat(Qt.TextFormat.PlainText)
         for button in (self.add_button, self.edit_button,
                        self.delete_button):
             row.addWidget(button)
-        row.addStretch()
-        row.addWidget(self.page_label)
-        row.addWidget(self.previous_button)
-        row.addWidget(self.next_button)
+        row.addWidget(self.page_label, 1)
+        for button in (self.goto_button, self.first_button,
+                       self.previous_button, self.next_button,
+                       self.last_button):
+            row.addWidget(button)
         layout.addLayout(row)
         return tab
 
@@ -569,8 +590,11 @@ class MainWindow(QMainWindow):
                 ('add', 'Add record…', self.add_button, []),
                 ('edit', 'Edit or view record…', self.edit_button, []),
                 ('delete', 'Delete records', self.delete_button, []),
+                ('goto', 'Go to key…', self.goto_button, ['Ctrl+G']),
+                ('first', 'First page', self.first_button, []),
                 ('previous', 'Previous page', self.previous_button, []),
-                ('next', 'Next page', self.next_button, [])):
+                ('next', 'Next page', self.next_button, []),
+                ('last', 'Last page', self.last_button, [])):
             action = QAction(text, self)
             action.setShortcuts([QKeySequence(key) for key in keys])
             # A disabled button ignores click().
@@ -758,10 +782,14 @@ class MainWindow(QMainWindow):
         self.edit_button.setText('View…' if self.readonly else 'Edit…')
         self.edit_button.setEnabled(ready and selected == 1)
         self.delete_button.setEnabled(writable and selected > 0)
-        self.previous_button.setEnabled(ready and len(self.positions) > 1)
-        self.next_button.setEnabled(
-            ready and self.page is not None
-            and self.page.next_pos is not None)
+        before = self.positions != [None]
+        after = self.page is not None and self.page.next_pos is not None
+        self.goto_button.setEnabled(ready and self.page is not None and (
+            before or bool(self.page.records)))
+        for button in (self.first_button, self.previous_button):
+            button.setEnabled(ready and before)
+        for button in (self.next_button, self.last_button):
+            button.setEnabled(ready and after)
         self.run_button.setEnabled(ready)
         self.cancel_button.setEnabled(
             any(job.title == 'Query' for job in self.pending))
@@ -1048,6 +1076,7 @@ class MainWindow(QMainWindow):
         """Set the controls for a table: its formats and no filters."""
         self.table = name
         self.positions, self.page_filter = [None], (b'', None)
+        self.arrival = None
         codecs = self.codecs.get(name, ('auto', 'auto'))
         widgets = (self.filter, self.value_filter, self.key_codec,
                    self.value_codec)
@@ -1230,7 +1259,11 @@ class MainWindow(QMainWindow):
             self.page_loading = False
             if request == (self.table, self.positions[-1],
                            *self.page_filter):
+                if len(self.positions) == 1:
+                    # After a jump, now it is known where the page starts.
+                    self.positions = [result[0].start]
                 self.show_page(*result)
+                self.arrive()
 
         self.submit('Format records' if page else 'Read records', work, done,
                     self.page_failed, quiet)
@@ -1280,8 +1313,10 @@ class MainWindow(QMainWindow):
         header.setStretchLastSection(False)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.data_view.setColumnWidth(2, 90)
-        self.page_label.setText(f'Page {len(self.positions)} · '
-                                f'{len(rows)} records')
+        # After a jump there is no telling how many pages are before.
+        number = (f'Page {len(self.positions)} · '
+                  if self.positions[0] is None else '')
+        self.page_label.setText(f'{number}{len(rows)} records')
 
     def selected_rows(self):
         """Selected rows."""
@@ -1299,7 +1334,7 @@ class MainWindow(QMainWindow):
         if contains and contains[1] != codec:
             # The filter looks at the text shown, which has changed.
             self.page_filter = prefix, (contains[0], codec)
-            self.positions = [None]
+            self.positions, self.arrival = [None], None
             self.load_page()
         elif self.page_loading:
             self.load_page()  # The one on its way has the previous format.
@@ -1331,19 +1366,70 @@ class MainWindow(QMainWindow):
                            else None)
         if filters != self.page_filter:
             self.page_filter, self.positions = filters, [None]
+            self.arrival = None
             self.load_page()
+
+    # -- Moving through the pages ------------------------------------------
+
+    def move_to(self, positions, arrival=None):
+        """Show another page.
+
+        Args:
+            positions: Where the pages up to the new one start.
+            arrival: Key to select, ``LAST_PAGE`` or ``PAST_THE_END``.
+        """
+        self.positions, self.arrival = positions, arrival
+        self.data_view.clearSelection()
+        self.load_page()
+
+    def first_page(self):
+        """First page."""
+        self.move_to([None])
 
     def next_page(self):
         """Next page."""
-        self.positions.append(self.page.next_pos)
-        self.data_view.clearSelection()
-        self.load_page()
+        self.move_to([*self.positions, self.page.next_pos])
 
     def previous_page(self):
-        """Previous page."""
-        self.positions.pop()
-        self.data_view.clearSelection()
-        self.load_page()
+        """Previous page; after a jump, the records before the current one."""
+        self.move_to(self.positions[:-1]
+                     or [core.Before(self.positions[0])])
+
+    def last_page(self):
+        """Last page."""
+        self.move_to([core.Before()], LAST_PAGE)
+
+    def go_to_key(self):
+        """Ask for a key and show the page that starts with it."""
+        page, codec = self.page, self.key_codec.currentText()
+        integer = page.flags['integerkey']
+        sample = page.records[0][0] if page.records else None
+        if codec == 'auto':
+            codec = ('utf-8' if sample is None
+                     else core.resolve_codec(sample, 'auto', integer))
+        dialog = GoToDialog(codec, len(sample) if integer and sample
+                            else None, self)
+        if dialog.exec():
+            key = dialog.key()
+            self.move_to([(key, None)], key)
+
+    def arrive(self):
+        """Select the key that was looked for, or show the last record."""
+        arrival, self.arrival = self.arrival, None
+        records = self.page.records
+        if arrival is None:
+            return
+        if arrival in (LAST_PAGE, PAST_THE_END):
+            self.data_view.scrollToBottom()
+            if arrival == PAST_THE_END:
+                self.change_label.setText(
+                    'There are no keys from that one on')
+        elif records and records[0][0] == arrival:
+            self.data_view.selectRow(0)
+        elif records:
+            self.change_label.setText('Key not found: showing the next one')
+        else:
+            self.move_to([core.Before()], PAST_THE_END)
 
     def current_codecs(self):
         """Codecs chosen for key and value."""

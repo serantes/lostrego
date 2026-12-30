@@ -256,15 +256,29 @@ class TableInfo:
         return MAIN_LABEL if self.name is None else self.name
 
 
+@dataclass(frozen=True)
+class Before:
+    """Position of the page that ends right before another position.
+
+    ``None`` is the end of the table, that is, the last page.
+    """
+
+    position: tuple | None = None
+
+
 @dataclass
 class Page:
-    """Page of records; ``next_pos`` is ``None`` on the last one."""
+    """Page of records; ``next_pos`` is ``None`` on the last one.
+
+    ``start`` is the position to read it again, ``None`` on the first one.
+    """
 
     records: list
     next_pos: tuple | None
     flags: dict
     txnid: int
     file_id: tuple | None = None
+    start: tuple | None = None
 
     @property
     def version(self):
@@ -432,6 +446,45 @@ def seek(cursor, position, dupsort):
         return False
     # The key is still there, but all its values sort earlier.
     return cursor.next_nodup() if cursor.key() == key else True
+
+
+def after_prefix(prefix):
+    """First key after those with a prefix; ``None`` if there cannot be."""
+    prefix = prefix.rstrip(b'\xff')
+    return prefix[:-1] + bytes([prefix[-1] + 1]) if prefix else None
+
+
+def start_before(cursor, end, prefix, dupsort, accepted, limit):
+    """Position of the page of records that ends before ``end``.
+
+    Args:
+        cursor: Cursor of the table.
+        end: Position; ``None`` is the end of the table or of the prefix.
+        prefix: Beginning of the keys, all together in the table.
+        dupsort: Whether the table has several values per key.
+        accepted: Function that tells whether a record counts.
+        limit: Records per page.
+
+    Returns:
+        The position, or ``None`` if the beginning is reached.
+    """
+    if end is None and prefix:
+        key = after_prefix(prefix)
+        end = key and (key, None)
+    found = (cursor.prev() if end is not None and seek(cursor, end, dupsort)
+             else cursor.last())
+    start, count, size = None, 0, 0
+    while found:
+        key, value = cursor.item()
+        if not key.startswith(prefix):
+            break
+        if accepted(key, value):
+            size += len(key) + len(value)
+            if count and (count >= limit or size > MAX_PAGE_BYTES):
+                return start
+            start, count = (key, value), count + 1
+        found = cursor.prev()
+    return None
 
 
 def clear_table(env, txn, name):
@@ -769,6 +822,9 @@ class LmdbManager:
              limit=DEFAULT_PAGE_SIZE, cancel=None):
         """Read a page of records starting at ``start`` (inclusive).
 
+        ``start`` may also be a :class:`Before`. Without enough records before
+        that position, the page is the first one, complete.
+
         ``contains`` is a ``(text, codec)`` pair: only values whose display
         text with that codec contains the text are returned. It may read the
         whole table, so setting the ``cancel`` event interrupts it.
@@ -781,34 +837,46 @@ class LmdbManager:
             database = open_table(self.env, txn, name)
             flags = table_flags(database, txn)
             # Sorted from the last byte, the keys with a prefix are scattered.
-            contiguous = not flags['reverse_key']
-            if start is None and prefix and contiguous:
-                start = (prefix, None)
+            lead = b'' if flags['reverse_key'] else prefix
+
+            def accepted(key, value):
+                """Tell whether a record passes the filters."""
+                if cancel is not None and cancel.is_set():
+                    raise CancelledError('Read cancelled')
+                return (key.startswith(prefix)
+                        and not (name is None
+                                 and is_subdb(self.env, txn, key, value))
+                        and (not contains or contains[0] in display(decode(
+                            value, contains[1], flags['integerdup']))))
+
             with txn.cursor(database) as cursor:
-                found = seek(cursor, start, flags['dupsort'])
+                if isinstance(start, Before):
+                    start = start_before(cursor, start.position, lead,
+                                         flags['dupsort'], accepted, limit)
+                elif start is not None:
+                    # LMDB rejects longer keys, even to search.
+                    start = start[0][:self.env.max_key_size()], start[1]
+                if start is not None and (
+                        start[0] < lead
+                        or seek(cursor, start, flags['dupsort'])
+                        and not (cursor.prev()
+                                 and cursor.key().startswith(lead))):
+                    start = None  # There is nothing before.
+                found = seek(cursor, start or (lead and (lead, None) or None),
+                             flags['dupsort'])
                 while found:
-                    if cancel is not None and cancel.is_set():
-                        raise CancelledError('Read cancelled')
                     key, value = cursor.item()
-                    if not key.startswith(prefix):
-                        if contiguous:
-                            break
-                        found = cursor.next()
-                        continue
-                    if name is None and is_subdb(self.env, txn, key, value):
-                        found = cursor.next()
-                        continue
-                    if contains and contains[0] not in display(decode(
-                            value, contains[1], flags['integerdup'])):
-                        found = cursor.next()
-                        continue
-                    if len(records) >= limit or size > MAX_PAGE_BYTES:
-                        next_pos = (key, value)
+                    if not key.startswith(lead):
                         break
-                    records.append((key, value))
-                    size += len(key) + len(value)
+                    if accepted(key, value):
+                        if len(records) >= limit or size > MAX_PAGE_BYTES:
+                            next_pos = (key, value)
+                            break
+                        records.append((key, value))
+                        size += len(key) + len(value)
                     found = cursor.next()
-            return Page(records, next_pos, flags, txn.id(), self.file_id)
+            return Page(records, next_pos, flags, txn.id(), self.file_id,
+                        start)
 
     def save_record(self, name, key, value, original=None, force=False):
         """Insert or modify a record.
