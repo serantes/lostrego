@@ -17,12 +17,37 @@
   exit.
 - In read-only mode the *Actions* of a table allow querying and dumping it, and
   `DELETE` is rejected before asking for confirmation.
+- In read-only mode the *Edit…* button of the *Data* tab is *View…* and shows
+  the record without letting you change it.
 - The query editor suggests tables, keywords and the fields inside the JSON
   values, following the path (Ctrl+Space).
 - The settings are stored in `~/.config/iserantes/lostrego/`. To keep the
   existing ones, move `~/.config/lostrego/Lostrego.conf` there.
 - `install.sh` installs the program in `~/.local/opt/lostrego`, in its own
   virtual environment, and removes the copy in `~/.local/share/lostrego`.
+- Queries and filters on JSON or text values are several times faster.
+- `key IN (...)`, or several `key =` joined with `OR`, go straight to those
+  keys, and `COUNT(*)` without `WHERE` reads no records.
+- The window stays responsive while a page with large values, or the result of
+  a query, is prepared.
+- Fixed: the record form changed non-breaking spaces and the U+2028 and U+2029
+  separators, even if the value was not touched.
+- Fixed: a failed export destroyed the existing file, and exporting to JSON
+  lost the columns with a repeated name, which now get a number.
+- Fixed: a JSON value nested too deeply left the window disabled.
+- Fixed: if another program replaced the data file, the old one was still
+  shown, and changes were written to it and lost.
+- Fixed: Ctrl+C copied the text of a cell cut to 300 characters.
+- Fixed: on opening a database with another one open, `@main` was shown instead
+  of the first table.
+- Fixed: the list of tables scrolled back on every automatic refresh.
+- Fixed: tooltips showed as formatted text the values that look like HTML.
+- Fixed: conditions confused integers above 2^53 stored as text.
+- Backups and compacted files are flushed to disk before they take their final
+  name.
+- Fixed: the key prefix filter missed records in *reverse_key* tables.
+- Fixed: restoring to a new path a dump that did not fit in its declared
+  maximum size offered to grow the open database.
 
 ## 0.2.0
 

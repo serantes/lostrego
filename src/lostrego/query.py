@@ -31,8 +31,9 @@ special characters go in double quotes.
 Comments: ``-- to the end of the line`` and ``/* ... */``, which may span
 several lines but not be nested.
 
-Conditions on ``key`` joined with ``AND`` narrow the scan; anything else
-requires reading the whole table, because LMDB has no other indexes.
+Conditions on ``key`` joined with ``AND`` narrow the scan, and so does a choice
+of keys with ``IN`` or ``OR``; anything else requires reading the whole table,
+because LMDB has no other indexes. ``COUNT(*)`` alone reads no records.
 """
 
 import heapq
@@ -60,6 +61,7 @@ from .expressions import (
     FUNCTIONS,
     MISSING,
     SWAPPED,
+    GroupRow,
     Node,
     QueryError,
     bind,
@@ -158,6 +160,7 @@ class Result:
     rows: list
     scanned: int = 0
     ranged: bool = False
+    counted: bool = False  # Without reading the records.
     truncated: bool = False
 
 
@@ -779,6 +782,51 @@ def merge_range(limits, other, flags):
         limits.prefix = other.prefix
 
 
+def key_points(node, codec, flags):
+    """Only keys that can satisfy a condition, or ``None`` if unknown."""
+    if node.kind == '=':
+        subject, other = node.arguments
+        if subject != Node('field', 'key') or other.kind != 'literal':
+            return None
+        bound = encode_bound(other.value, codec, flags)
+        return None if bound is None else {bound}
+    if node.kind not in ('and', 'or'):
+        return None
+    choices = [key_points(argument, codec, flags)
+               for argument in node.arguments]
+    if node.kind == 'or':
+        return None if None in choices else set().union(*choices)
+    # The other conditions are checked on each record.
+    return min((keys for keys in choices if keys is not None), key=len,
+               default=None)
+
+
+def records_at(cursor, keys):
+    """Yield the records with some keys, all the values of each one."""
+    for wanted in keys:
+        found = cursor.set_range(wanted)
+        while found and cursor.key() == wanted:
+            yield cursor.item()
+            found = cursor.next()
+
+
+def records_between(cursor, limits, flags):
+    """Yield the records in a range of keys."""
+    start = max(limits.lower or b'', limits.prefix,
+                key=lambda raw: order_key(raw, flags))
+    upper = (None if limits.upper is None
+             else order_key(limits.upper, flags))
+    found = cursor.set_range(start) if start else cursor.first()
+    while found:
+        key, value = cursor.item()
+        if upper is not None and order_key(key, flags) > upper:
+            break
+        if not key.startswith(limits.prefix):
+            break
+        yield key, value
+        found = cursor.next()
+
+
 def scan(env, txn, query, codecs, stats, cancel=None):
     """Yield the rows that satisfy the condition of ``query``."""
     database = open_table(env, txn, query.table)
@@ -790,20 +838,18 @@ def scan(env, txn, query, codecs, stats, cancel=None):
             size = len(cursor.key()) if cursor.first() else 8
         key_codec = f'u{size * 8}-{NATIVE_SUFFIX}'
     limits = key_range(query.where, key_codec, flags)
-    start = max(limits.lower or b'', limits.prefix,
-                key=lambda raw: order_key(raw, flags))
-    stats.ranged = bool(start) or limits.upper is not None
-    upper = (None if limits.upper is None
-             else order_key(limits.upper, flags))
+    points = query.where and key_points(query.where, key_codec, flags)
+    stats.ranged = bool(points or limits.lower or limits.prefix
+                        or limits.upper is not None)
     context = (key_codec, value_codec, flags)
     with txn.cursor(database) as cursor:
-        found = cursor.set_range(start) if start else cursor.first()
-        while found:
-            key, value = cursor.item()
-            if upper is not None and order_key(key, flags) > upper:
-                break
-            if not key.startswith(limits.prefix):
-                break
+        if points:
+            # In the order of the table, like any other query.
+            records = records_at(cursor, sorted(
+                points, key=lambda raw: order_key(raw, flags)))
+        else:
+            records = records_between(cursor, limits, flags)
+        for key, value in records:
             if cancel is not None and cancel.is_set():
                 raise CancelledError('Query cancelled')
             if not (query.table is None and is_subdb(env, txn, key, value)):
@@ -811,7 +857,6 @@ def scan(env, txn, query, codecs, stats, cancel=None):
                 row = Row(key, value, context)
                 if query.where is None or evaluate(query.where, row):
                     yield row
-            found = cursor.next()
 
 
 class Descending:
@@ -851,6 +896,23 @@ def distinct_rows(rows, columns):
             yield row
 
 
+def only_counts(query):
+    """Tell whether a query only asks for the number of records."""
+    # The main table does not qualify: it also holds the list of tables.
+    return (query.grouped and query.where is None and not query.group
+            and query.table is not None
+            and query.aggregates == [Node('aggregate', 'count',
+                                          value=False)])
+
+
+def count_rows(env, txn, query):
+    """Yield the group of all the records, which LMDB keeps counted."""
+    database = open_table(env, txn, query.table)
+    row = GroupRow([txn.stat(database)['entries']])
+    if query.having is None or evaluate(query.having, row):
+        yield row
+
+
 def execute(manager, query, codecs=('auto', 'auto'), cancel=None,
             default_limit=DEFAULT_QUERY_LIMIT):
     """Run a SELECT over a snapshot of the database."""
@@ -859,7 +921,10 @@ def execute(manager, query, codecs=('auto', 'auto'), cancel=None,
     result = Result([column.label for column in query.columns], [])
     with manager.read() as txn, closing(scan(
             manager.env, txn, query, codecs, result, cancel)) as rows:
-        if query.grouped:
+        if only_counts(query):
+            result.counted = True
+            rows = count_rows(manager.env, txn, query)
+        elif query.grouped:
             rows = group_rows(rows, query.group, query.aggregates,
                               query.having)
         if query.distinct:

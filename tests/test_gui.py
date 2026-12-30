@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -11,6 +12,7 @@ from PySide6.QtGui import QKeySequence, QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
+    QDialogButtonBox,
     QLabel,
     QLineEdit,
     QMenu,
@@ -324,6 +326,39 @@ def test_record_dialog():
     assert app is not None
 
 
+@pytest.mark.parametrize('text', [
+    'a\u00a0b', 'a\u2028b', 'a\u2029b', 'a\ufdd0b', 'a\r\nb\rc'])
+def test_record_dialog_keeps_characters(text):
+    """Characters that Qt replaces are neither lost nor changed."""
+    app = QApplication.instance() or QApplication([])
+    flags = dict.fromkeys(core.TABLE_FLAGS, False)
+    record = (b'k', text.encode())
+    dialog = RecordDialog(('auto', 'auto'), flags, record)
+    assert dialog.values() == record
+    for codec in ('hex', 'utf-8', 'hex', 'json formatted', 'utf-8'):
+        dialog.combos['value'].setCurrentText(codec)
+        assert dialog.values() == record
+    key = (text.encode(), b'v')
+    assert RecordDialog(('auto', 'auto'), flags, key).values() == key
+    assert app is not None
+
+
+def test_record_dialog_edits_special_spaces():
+    """Editing a value only changes what is typed."""
+    app = QApplication.instance() or QApplication([])
+    flags = dict.fromkeys(core.TABLE_FLAGS, False)
+    dialog = RecordDialog(('auto', 'auto'), flags,
+                          (b'k', 'a\u00a0b\u2028c\nd'.encode()))
+    dialog.value_edit.moveCursor(QTextCursor.MoveOperation.End)
+    dialog.value_edit.insertPlainText('!')
+    assert dialog.values()[1].decode() == 'a\u00a0b\u2028c\nd!'
+    # A character that the editor cannot hold is edited in hexadecimal.
+    dialog = RecordDialog(('auto', 'auto'), flags,
+                          (b'k', 'a\u2029b'.encode()))
+    assert dialog.combos['value'].currentText() == 'hex'
+    assert app is not None
+
+
 def test_record_dialog_formatted_json():
     """Formatted JSON is only for viewing and is never saved."""
     app = QApplication.instance() or QApplication([])
@@ -518,8 +553,8 @@ def test_readonly_disables_changes(window, tmp_path, monkeypatch):
                 {action.text() for action in menu.actions()
                  if action.isEnabled() and not action.isSeparator()})
 
-    reading = {'check', 'readers', 'dump'}
-    changes = {'new table', 'add', 'edit', 'delete', 'sync', 'resize',
+    reading = {'check', 'readers', 'dump', 'edit'}  # It only shows it.
+    changes = {'new table', 'add', 'delete', 'sync', 'resize',
                'compact'}
     entries = {'Query', 'Dump to text…'}
     assert state() == (reading | changes, entries | {
@@ -532,9 +567,8 @@ def test_readonly_disables_changes(window, tmp_path, monkeypatch):
     def unexpected(*_args, **_kwargs):
         raise AssertionError('Nothing should be asked')
 
-    monkeypatch.setattr(RecordDialog, 'exec', unexpected)
+    monkeypatch.setattr(MainWindow, 'save_record', unexpected)
     monkeypatch.setattr(MainWindow, 'confirm', unexpected)
-    window.data_view.doubleClicked.emit(window.data_model.index(0, 0))
     window.query_edit.setPlainText('DELETE FROM people')
     window.run_query()
     settle(app, window)
@@ -769,3 +803,303 @@ def test_result_column_names(window):
     label = dialog.findChildren(QLabel)[1]
     assert label.text() == '<b>a & b'
     assert label.textFormat() == Qt.TextFormat.PlainText
+
+
+def test_export(window, tmp_path, monkeypatch):
+    """Nothing is lost on export, and a failure keeps the previous file."""
+    app = QApplication.instance()
+    path = tmp_path / 'out.csv'
+    monkeypatch.setattr(main_window.QFileDialog, 'getSaveFileName',
+                        lambda *_: (str(path), ''))
+    window.submit('Save', lambda: window.manager.save_record(
+        'people', b'a', b'{"name": "\\ud800"}'))
+    settle(app, window)
+    window.query_edit.setPlainText(
+        'SELECT *, key, size AS key_2, value.name FROM people LIMIT 1')
+    window.run_query()
+    settle(app, window)
+    window.export_result()
+    lines = path.read_text(encoding='utf-8').splitlines()
+    assert lines[0] == 'key,value,key,key_2,value.name'
+    assert lines[1].endswith('\\ud800')
+    path = tmp_path / 'out.json'
+    window.export_result()
+    exported = json.loads(path.read_text(encoding='utf-8'))
+    assert exported == [{'key': 'a', 'value': {'name': '\ud800'},
+                         'key_3': 'a', 'key_2': 18,
+                         'value.name': '\ud800'}]
+    assert not window.messages
+    before = path.read_bytes()
+
+    def fail(*_, **__):
+        raise OSError('disk full')
+
+    monkeypatch.setattr(main_window.json, 'dump', fail)
+    window.export_result()
+    assert window.messages == ['disk full']
+    assert path.read_bytes() == before
+    assert not list(tmp_path.glob('*.partial'))
+
+
+def test_query_keeps_special_spaces(window):
+    """A non-breaking space can be searched."""
+    app = QApplication.instance()
+    window.submit('Save', lambda: window.manager.save_record(
+        'people', b'nbsp', 'a\u00a0b'.encode()))
+    settle(app, window)
+    window.query_edit.setPlainText(
+        "SELECT key FROM people WHERE value = 'a\u00a0b'")
+    window.run_query()
+    settle(app, window)
+    assert window.result.rows == [['nbsp']]
+
+
+def test_deeply_nested_json(window):
+    """JSON too deep to be read is shown as text and blocks nothing."""
+    app = QApplication.instance()
+    raw = b'[' * 50000 + b']' * 50000
+    window.submit('Save', lambda: window.manager.save_record(
+        'people', b'a', raw))
+    window.refresh()
+    settle(app, window)
+    assert window.data_model.rows[0][:2] == ['a', raw.decode()]
+    assert window.run_button.isEnabled()
+
+
+def test_controls_after_an_error(window):
+    """An unexpected error on showing a result leaves the controls usable."""
+    def fail(_):
+        raise RuntimeError('unexpected')
+
+    job = main_window.Job('Test', None, fail, generation=window.generation)
+    window.pending.append(job)
+    window.update_state()
+    assert not window.run_button.isEnabled()
+    with pytest.raises(RuntimeError):
+        window.job_succeeded(job, None)
+    assert window.run_button.isEnabled()
+
+
+def test_pages_are_formatted_in_the_worker(window, monkeypatch):
+    """Formatting never runs in the thread of the window."""
+    app = QApplication.instance()
+    threads, display = set(), core.display
+
+    def spy(value):
+        threads.add(threading.current_thread())
+        return display(value)
+
+    monkeypatch.setattr(core, 'display', spy)
+    window.refresh()
+    settle(app, window)
+    window.value_codec.setCurrentText('hex')
+    settle(app, window)
+    window.next_page()
+    settle(app, window)
+    assert threads and threading.main_thread() not in threads
+
+
+def test_format_change_reuses_the_page(window, monkeypatch):
+    """Another format does not read again, and keeps the selection."""
+    app = QApplication.instance()
+    page = window.page
+    window.data_view.selectRow(3)
+    window.change_label.setText('changed')
+    monkeypatch.setattr(window.manager, 'page', None)
+    window.value_codec.setCurrentText('hex')
+    settle(app, window)
+    assert window.page is page
+    assert window.data_model.rows[0][1] == page.records[0][1].hex()
+    assert window.selected_rows() == [3]
+    assert window.change_label.text() == 'changed'
+    assert not window.messages
+
+
+def test_format_change_while_loading(window):
+    """What is shown always has the last format chosen."""
+    app = QApplication.instance()
+    release = threading.Event()
+    window.submit('Block', lambda: release.wait(10))
+    window.next_page()
+    window.value_codec.setCurrentText('hex')
+    window.value_codec.setCurrentText('utf-8')
+    window.value_codec.setCurrentText('hex')
+    release.set()
+    settle(app, window)
+    assert window.data_model.rows[0][:2] == [
+        'p:010', b'{"name": "Ana 10"}'.hex()]
+    assert window.next_button.isEnabled() and not window.messages
+
+
+def test_cancelled_format(window):
+    """Formatting stops when nobody wants the page any more."""
+    cancel = threading.Event()
+    codecs = ('auto', 'auto')
+    assert len(main_window.format_page(window.page, codecs, cancel)) == 10
+    cancel.set()
+    with pytest.raises(core.CancelledError):
+        main_window.format_page(window.page, codecs, cancel)
+
+
+def test_results_are_formatted_in_the_worker(window, monkeypatch):
+    """Formatting a result does not block the window and can be cancelled."""
+    app = QApplication.instance()
+    threads, display = set(), core.display
+
+    def spy(value):
+        threads.add(threading.current_thread())
+        return display(value)
+
+    monkeypatch.setattr(core, 'display', spy)
+    window.query_edit.setPlainText('SELECT key, value.name FROM people')
+    window.run_query()
+    settle(app, window)
+    assert window.query_model.rows[1] == ['p:001', 'Ana 1']
+    assert len(window.query_model.rows) == len(window.result.rows) == 25
+    assert threads and threading.main_thread() not in threads
+    previous = window.result
+
+    def cancel(value):
+        window.cancel.set()
+        return display(value)
+
+    monkeypatch.setattr(core, 'display', cancel)
+    window.run_query()
+    settle(app, window)
+    assert window.query_label.text() == 'Query cancelled'
+    # The previous result is still there, whole.
+    assert window.result is previous and len(window.query_model.rows) == 25
+    assert window.run_button.isEnabled() and not window.messages
+
+
+def test_replaced_data_file(window, tmp_path):
+    """Another data file in the same place is noticed and shown."""
+    app = QApplication.instance()
+    window.monitor.stop()
+    data = tmp_path / 'db' / core.DATA_FILE
+
+    def replace(name, key):
+        manager = core.LmdbManager()
+        manager.create(tmp_path / name, map_size=4 * MIB)
+        manager.create_table('people')
+        manager.save_record('people', key, b'x')
+        manager.close()
+        (tmp_path / name / core.DATA_FILE).replace(data)
+
+    def check():
+        window.check_changes()
+        settle(app, window)
+        return [key for key, _ in window.page.records]
+
+    old = check()
+    assert len(old) == 10 and not window.change_label.text()
+    data.rename(tmp_path / 'away')
+    assert check() == old
+    assert window.change_label.text() == main_window.MISSING_FILE
+    (tmp_path / 'away').rename(data)
+    assert check() == old and not window.change_label.text()
+    replace('one', b'first')
+    assert check() == [b'first']
+    assert window.log.toPlainText().count('has been replaced') == 1
+    window.auto_refresh.setChecked(False)
+    replace('two', b'second')
+    assert check() == [b'first']
+    assert 'has changed' in window.change_label.text()
+    window.refresh()
+    settle(app, window)
+    assert check() == [b'second'] and not window.change_label.text()
+    assert not window.messages
+
+
+def test_copy_whole_cell(window):
+    """Ctrl+C copies all the text, not the part that fits in the cell."""
+    app = QApplication.instance()
+    text = 'line\n' + 'x' * 5000
+    window.submit('Save', lambda: window.manager.save_record(
+        'people', b'a', text.encode()))
+    window.refresh()
+    settle(app, window)
+    window.data_view.setCurrentIndex(window.data_model.index(0, 1))
+    QTest.keySequence(window.data_view,
+                      QKeySequence(QKeySequence.StandardKey.Copy))
+    assert app.clipboard().text() == text
+
+
+def test_tooltips_are_plain_text(window):
+    """Text that looks like HTML is shown as it is."""
+    role = Qt.ItemDataRole.ToolTipRole
+    model = window.query_model
+    model.load(['a'], [['<b>x</b> & <img src="y">'], ['a < b\nc']])
+    shown = model.data(model.index(0, 0), role)
+    assert '&lt;b&gt;x&lt;/b&gt; &amp; &lt;img' in shown
+    assert model.data(model.index(1, 0), role) == 'a < b\nc'
+
+
+def test_table_list_keeps_its_position(window):
+    """A refresh does not scroll the list, but a new table is shown."""
+    app = QApplication.instance()
+    window.monitor.stop()
+
+    def create():
+        for index in range(80):
+            window.manager.create_table(f't{index:02}')
+
+    window.submit('Create', create)
+    window.refresh()
+    settle(app, window)
+    bar = window.tree.verticalScrollBar()
+    assert bar.maximum() > 20
+    for position in (bar.maximum(), 7):
+        bar.setValue(position)
+        window.refresh(quiet=True)
+        settle(app, window, 0.05)
+        assert bar.value() == position
+    window.go_to_table('t79')
+    settle(app, window, 0.05)
+    assert window.tree.currentItem().text(0) == 't79'
+    assert bar.value() > 7
+
+
+def test_view_record(window, tmp_path, monkeypatch):
+    """In read-only mode a record can be seen but not edited."""
+    app = QApplication.instance()
+    shown = []
+
+    def accept(dialog):
+        shown.append(dialog)
+        return True
+
+    monkeypatch.setattr(RecordDialog, 'exec', accept)
+    monkeypatch.setattr(MainWindow, 'save_record',
+                        lambda *_: pytest.fail('Nothing can be saved'))
+    assert window.edit_button.text() == 'Edit…'
+    window.open_readonly.setChecked(True)
+    window.open_database(str(tmp_path / 'db'))
+    settle(app, window)
+    assert window.table == 'people'  # Not @main, as on the first opening.
+    assert window.edit_button.text() == 'View…'
+    assert not window.edit_button.isEnabled()
+    window.data_view.selectRow(1)
+    window.edit_button.click()
+    window.data_view.doubleClicked.emit(window.data_model.index(1, 0))
+    assert len(shown) == 2
+    dialog, buttons = shown[0], QDialogButtonBox.StandardButton
+    assert dialog.windowTitle() == 'View record'
+    assert dialog.buttons.standardButtons() == buttons.Close
+    assert dialog.key_edit.text() == 'p:001'
+    combo = dialog.combos['value']
+    for codec, text in (
+            ('json formatted', '{\n  "name": "Ana 1"\n}'),
+            ('json', '{"name": "Ana 1"}'),
+            ('u32-be', '{"name": "Ana 1"}'),  # Impossible: as it was.
+            ('hex', b'{"name": "Ana 1"}'.hex())):
+        combo.setCurrentText(codec)
+        assert dialog.value_edit.toPlainText() == text
+        assert dialog.value_edit.isReadOnly() and dialog.key_edit.isReadOnly()
+    dialog.show()
+    dialog.buttons.button(buttons.Close).click()
+    assert not dialog.isVisible()
+    window.open_readonly.setChecked(False)
+    window.open_database(str(tmp_path / 'db'))
+    settle(app, window)
+    assert window.edit_button.text() == 'Edit…'

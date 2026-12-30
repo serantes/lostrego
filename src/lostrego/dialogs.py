@@ -1,5 +1,7 @@
 """Dialogs to create databases, tables and records, and to restore."""
 
+import re
+
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFontDatabase, QKeySequence
 from PySide6.QtWidgets import (
@@ -25,9 +27,11 @@ from PySide6.QtWidgets import (
 
 from . import core
 from .constants import MIB
-from .widgets import JSON_FORMATTED, make_button, make_codec_combo
+from .widgets import JSON_FORMATTED, TextEdit, make_button, make_codec_combo
 
 MAX_LINE_CHARS = 80  # Longer texts get a multi-line field.
+# Characters that the editor always turns into line breaks.
+PARAGRAPH_RE = re.compile('[\u2029\ufdd0\ufdd1]')
 
 
 class FormDialog(QDialog):
@@ -212,19 +216,26 @@ class TableDialog(FormDialog):
 
 
 class RecordDialog(FormDialog):
-    """Creation and editing of a record."""
+    """Creation and editing of a record, or only viewing it."""
 
-    def __init__(self, codecs, flags, record=None, parent=None):
-        super().__init__('Edit record' if record else 'New record',
-                         parent)
+    def __init__(self, codecs, flags, record=None, parent=None,
+                 readonly=False):
+        title = 'Edit record' if record else 'New record'
+        super().__init__('View record' if readonly else title, parent)
         self.resize(680, 460)
         self.record = record
+        self.readonly = readonly
         # Text of the value while its formatted JSON is shown instead.
         self.typed = None
         fixed = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
-        self.key_edit, self.value_edit = QLineEdit(), QPlainTextEdit()
+        self.key_edit, self.value_edit = QLineEdit(), TextEdit()
         self.key_edit.setFont(fixed)
         self.value_edit.setFont(fixed)
+        if readonly:
+            self.key_edit.setReadOnly(True)
+            self.value_edit.setReadOnly(True)
+            self.buttons.setStandardButtons(
+                QDialogButtonBox.StandardButton.Close)
         self.combos, self.current = {}, {}
         for part, index, flag in (('key', 0, 'integerkey'),
                                   ('value', 1, 'integerdup')):
@@ -232,7 +243,9 @@ class RecordDialog(FormDialog):
             if record:
                 codec = core.resolve_codec(record[index], codec, flags[flag])
                 try:
-                    core.to_text(record[index], codec)
+                    if PARAGRAPH_RE.search(
+                            core.to_text(record[index], codec)):
+                        codec = 'hex'  # Editing the text would lose them.
                 except ValueError:
                     codec = 'hex'
                 if part == 'key' and any(
@@ -275,7 +288,7 @@ class RecordDialog(FormDialog):
         if part == 'value' and self.typed is not None:
             self.set_text(part, self.typed)
             self.typed = None
-            self.value_edit.setReadOnly(False)
+            self.value_edit.setReadOnly(self.readonly)
         formatted = codec == JSON_FORMATTED
         if formatted:
             # The current codec does not change: it is that of this text,
@@ -283,7 +296,9 @@ class RecordDialog(FormDialog):
             self.typed = self.text(part)
             self.value_edit.setReadOnly(True)
         try:
-            raw = core.encode(self.text(part), self.current[part])
+            # When only viewing, the text always comes from the record.
+            raw = (self.record[part == 'value'] if self.readonly
+                   else self.encoded(part))
             self.set_text(part, core.format_json(raw) if formatted
                           else core.to_text(raw, codec))
         except ValueError:
@@ -299,8 +314,8 @@ class RecordDialog(FormDialog):
             try:
                 original = core.to_text(raw, codec)
                 # The editor normalizes line endings.
-                if original.replace('\r\n', '\n').replace(
-                        '\r', '\n') == text:
+                if PARAGRAPH_RE.sub('\n', original.replace(
+                        '\r\n', '\n').replace('\r', '\n')) == text:
                     return raw
             except ValueError:
                 pass
@@ -398,7 +413,7 @@ class SavedQueryDialog(FormDialog):
         self.used = {name.casefold() for name in used}
         self.name = QLineEdit(name)
         self.name.selectAll()
-        self.query = QPlainTextEdit(text)
+        self.query = TextEdit(text)
         self.query.setFont(QFontDatabase.systemFont(
             QFontDatabase.SystemFont.FixedFont))
         self.form.addRow('Name', self.name)

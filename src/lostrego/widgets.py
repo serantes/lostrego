@@ -1,10 +1,14 @@
 """Table model and small widget helpers shared by the windows."""
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
-from PySide6.QtGui import QIcon
+from html import escape
+
+from PySide6.QtCore import QAbstractTableModel, QModelIndex
+from PySide6.QtGui import QIcon, QKeySequence, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QComboBox,
+    QPlainTextEdit,
     QPushButton,
     QTableView,
     QToolButton,
@@ -14,6 +18,37 @@ from . import core
 
 MAX_CELL_CHARS = 300
 JSON_FORMATTED = 'json formatted'  # Only to view, so it is not a codec.
+
+
+class TextEdit(QPlainTextEdit):
+    """Text editor that returns the text as it is.
+
+    The one in Qt turns non-breaking spaces into normal ones and U+2028 into
+    line breaks.
+    """
+
+    def toPlainText(self):  # noqa: N802
+        """Text, where only the ends of paragraphs become line breaks."""
+        return self.document().toRawText().replace('\u2029', '\n')
+
+
+def plain_tooltip(text):
+    """Tooltip that shows a text as it is, even if it looks like HTML."""
+    if Qt.mightBeRichText(text):
+        return f'<p style="white-space: pre-wrap">{escape(text)}</p>'
+    return text
+
+
+def unique_names(names):
+    """Tell repeated names apart with a number: ``key``, ``key_2``."""
+    result, used = [], set(names)
+    for name in names:
+        unique, number = name, 1
+        while unique in result or (number > 1 and unique in used):
+            number += 1
+            unique = f'{name}_{number}'
+        result.append(unique)
+    return result
 
 
 def format_size(size):
@@ -56,7 +91,7 @@ class GridModel(QAbstractTableModel):
             text = text if len(text) <= limit else text[:limit] + '…'
             if role == Qt.ItemDataRole.DisplayRole:
                 return ' '.join(text.split('\n'))
-            return text
+            return plain_tooltip(text)
         return None
 
     def headerData(self, section, orientation,  # noqa: N802
@@ -69,9 +104,23 @@ class GridModel(QAbstractTableModel):
         return section + 1
 
 
+class GridView(QTableView):
+    """Table view that copies the whole text of the current cell."""
+
+    def keyPressEvent(self, event):  # noqa: N802
+        """Copy; the default would copy the text cut to fit the cell."""
+        index = self.currentIndex()
+        if event.matches(QKeySequence.StandardKey.Copy):
+            if index.isValid():
+                QApplication.clipboard().setText(
+                    self.model().rows[index.row()][index.column()])
+            return
+        super().keyPressEvent(event)
+
+
 def make_grid(model):
     """Table view with the common settings."""
-    view = QTableView()
+    view = GridView()
     view.setModel(model)
     view.setAlternatingRowColors(True)
     view.setWordWrap(False)

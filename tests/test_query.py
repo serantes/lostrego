@@ -1,6 +1,7 @@
 """Query language: names, order, groups, functions and suggestions."""
 
 import json
+import sys
 
 import pytest
 
@@ -300,3 +301,122 @@ def test_sample_limits(own_db):
     assert not {'a.b', '', 'n500'} & members.keys()
     assert completion.sample_fields(own_db, 'missing') == {}
     assert completion.sample_fields(own_db, 'people', 'hex') == {}
+
+
+@pytest.mark.parametrize('where, expected', [
+    ('key = 9007199254740992', []),
+    ('key = 9007199254740993', ['9007199254740993']),
+    ('key > 9007199254740992', ['1e20', '9007199254740993']),
+    ('key = value.id', ['9007199254740993']),
+    ('key = value.near', []),
+    ('key = 5', ['5.0']),
+    ('key = 1e20', ['1e20']),
+])
+def test_large_integers_as_text(own_db, where, expected):
+    """Integers that do not fit in a float are compared exactly."""
+    own_db.create_table('large')
+    for key, value in (
+            (b'9007199254740993',
+             b'{"id": 9007199254740993, "near": 9007199254740992}'),
+            (b'5.0', b''), (b'1e20', b''), (b'text', b'')):
+        own_db.save_record('large', key, value)
+    result = query.execute(own_db, query.parse(
+        f'SELECT key FROM large WHERE {where}'))
+    assert [row[0] for row in result.rows] == expected
+
+
+@pytest.fixture(name='keys_db')
+def keys_db_fixture(own_db):
+    """Tables with keys of every kind."""
+    own_db.create_table('texts')
+    own_db.create_table('several', dupsort=True)
+    own_db.create_table('integers', integerkey=True)
+    own_db.create_table('reverse', reverse_key=True)
+    with own_db.write() as txn:
+        texts, several, integers, reverse = (
+            core.open_table(own_db.env, txn, name)
+            for name in ('texts', 'several', 'integers', 'reverse'))
+        for index in range(300):
+            text, value = b'k%d' % index, b'%d' % index
+            txn.put(text, value, db=texts)
+            txn.put(text, value, db=reverse)
+            txn.put(b'k%d' % (index % 9), b'%03d' % index, db=several)
+            txn.put(index.to_bytes(8, sys.byteorder), value, db=integers)
+        txn.put(b'\xff\x00', b'binary', db=texts)
+        txn.put(b'k5', b'main')
+    return own_db
+
+
+@pytest.mark.parametrize('where, scanned', [
+    ("key IN ('k7', 'k5', 'k7', 'none')", 2),
+    ("key = 'k5' OR key = 'k7'", 2),
+    ("key IN ('k5', 'k7') AND value = '7'", 2),
+    ("value = '7' AND (key = 'k5' OR key IN ('k7', 'k8'))", 3),
+    ("(key = 'k5' AND value = '5') OR key = 'k6'", 2),
+    ("key IN ('k5', 'k7') AND key IN ('k7', 'k8', 'k9')", 2),
+    ("key IN ('k5', 'k7') AND key > 'k6'", 2),
+    ("key IN (X'ff00', 'k5')", 2),
+    ("key IN ('', 'k5')", 1),
+    ("key IN ('none')", 0),
+    # These have to read the whole table.
+    ("key = 'k5' OR value = '7'", None),
+    ("key IN ('k5', 7)", None),
+    ("key NOT IN ('k5', 'k7')", None),
+    ("NOT (key = 'k5')", None),
+    ("key IN ('k5', value)", None),
+])
+def test_chosen_keys(keys_db, monkeypatch, where, scanned):
+    """Going straight to some keys gives the same as reading everything."""
+    for table in ('texts', 'several', 'reverse', '@main'):
+        text = f'SELECT key, value FROM {table} WHERE {where}'
+        fast = run(keys_db, text)
+        with monkeypatch.context() as patch:
+            patch.setattr(query, 'key_points', lambda *_: None)
+            assert run(keys_db, text).rows == fast.rows
+        if table == 'texts':
+            assert fast.ranged == (scanned is not None)
+            assert fast.scanned == (301 if scanned is None else scanned)
+
+
+def test_chosen_integer_keys(keys_db):
+    """Numbers also choose keys, and are returned in order."""
+    result = run(keys_db, 'SELECT key FROM integers '
+                          'WHERE key IN (256, 3, 255, 999, -1.5)')
+    assert result.rows == [[3], [255], [256]] and not result.ranged
+    result = run(keys_db, 'SELECT key FROM integers '
+                          'WHERE key IN (256, 3, 255, 999)')
+    assert result.rows == [[3], [255], [256]] and result.scanned == 3
+
+
+def test_delete_chosen_keys(keys_db):
+    """DELETE removes every value of the chosen keys, and nothing else."""
+    parsed = query.parse("DELETE FROM several WHERE key IN ('k1', 'k3')")
+    count = query.execute_delete(keys_db, parsed, dry_run=True)
+    assert query.execute_delete(keys_db, parsed) == count == 67
+    left = run(keys_db, 'SELECT DISTINCT key FROM several').rows
+    assert [row[0] for row in left] == ['k0', 'k2', 'k4', 'k5', 'k6', 'k7',
+                                        'k8']
+
+
+@pytest.mark.parametrize('columns, rest, rows, counted', [
+    ('COUNT(*)', '', [[300]], True),
+    ('COUNT(*) * 2 AS double, COUNT(*)', '', [[600, 300]], True),
+    ('COUNT(*)', 'HAVING COUNT(*) > 300', [], True),
+    ('COUNT(*)', 'LIMIT 0', [], True),
+    ('COUNT(*), MAX(size)', '', [[300, 3]], False),
+    ('COUNT(value)', '', [[300]], False),
+    ('COUNT(*)', "WHERE key = 'k1'", [[34]], False),
+])
+def test_count_without_reading(keys_db, columns, rest, rows, counted):
+    """The number of records is known without reading them."""
+    result = run(keys_db, f'SELECT {columns} FROM several {rest}')
+    assert result.rows == rows and result.counted == counted
+    assert (result.scanned == 0) == counted
+
+
+def test_count_special_tables(keys_db):
+    """The main table does not count the others; an empty one has zero."""
+    assert run(keys_db, 'SELECT COUNT(*) FROM @main').rows == [[1]]
+    assert run(keys_db, 'SELECT COUNT(*) FROM "my table"').rows == [[0]]
+    with pytest.raises(core.ManagerError, match='no longer exists'):
+        run(keys_db, 'SELECT COUNT(*) FROM missing')

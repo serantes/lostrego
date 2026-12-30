@@ -50,7 +50,8 @@ To update, run it again. `--uninstall` removes it and `--prefix` changes
 - In-place compaction only works on Linux/macOS and needs exclusive use.
 - Backups, dumps, checks and long queries keep a read transaction open:
   while they run, the file may grow if others are writing.
-- Only conditions on `key` joined with `AND` avoid scanning the whole table.
+- Only conditions on `key` joined with `AND`, or a choice of keys with `IN` or
+  `OR`, avoid scanning the whole table.
 
 ## Development
 

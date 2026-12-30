@@ -7,6 +7,7 @@ function null, which is represented by ``MISSING``.
 
 import json
 import re
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
@@ -26,6 +27,8 @@ COMPARISONS = {
 SWAPPED = {'=': '=', '!=': '!=', '<': '>', '<=': '>=', '>': '<', '>=': '<='}
 AGGREGATES = ('count', 'sum', 'avg', 'min', 'max', 'group_concat')
 MISSING = object()
+# From here on, not every integer can be a float.
+MAX_EXACT_FLOAT = 2 ** 53
 
 
 class QueryError(ManagerError):
@@ -252,6 +255,15 @@ def compute(node, row):
 
 # -- Conditions ------------------------------------------------------------
 
+def to_number(value):
+    """Number in a text (raises ``ValueError``); large integers are exact."""
+    result = float(value)
+    if abs(result) >= MAX_EXACT_FLOAT:
+        with suppress(ValueError):
+            return int(value)
+    return result
+
+
 def compare(operator, value, other, symmetric=False):
     """Compare without mixing types; numbers stored as text are allowed.
 
@@ -262,9 +274,9 @@ def compare(operator, value, other, symmetric=False):
         return False
     try:
         if is_number(other) and isinstance(value, str):
-            value = float(value)
+            value = to_number(value)
         elif symmetric and is_number(value) and isinstance(other, str):
-            other = float(other)
+            other = to_number(other)
     except ValueError:
         return operator == '!='
     comparable = ((is_number(value) and is_number(other))

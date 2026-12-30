@@ -10,6 +10,8 @@ Rules this module follows to coexist with other applications:
   kept: another application may drop or recreate them.
 * If another process grows the map (``MapResizedError``), the new size is
   adopted and the operation retried.
+* If another program puts a different data file in its place, the environment
+  is reopened: the old file no longer has a name and nobody else sees it.
 * A record is only overwritten if it is still as it was when read;
   otherwise ``ConflictError`` is raised.
 * The lock file of an open environment is never opened with ``open()``:
@@ -20,10 +22,11 @@ The class is not thread-safe: use it from a single thread.
 
 import json
 import os
+import re
 import shutil
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -44,6 +47,7 @@ DEFAULT_MAX_DBS = 512
 DEFAULT_MAX_READERS = 126
 DEFAULT_PAGE_SIZE = 500
 MAX_PAGE_BYTES = 64 * 1024 ** 2
+MIN_RESTORE_MAP_SIZE = 1024 ** 2
 
 # sizeof(MDB_db): size of the value describing each table in the main one.
 SUBDB_RECORD_SIZE = 48
@@ -92,45 +96,54 @@ INT_CODECS = {
 }
 CODECS = ('auto', 'utf-8', 'json', 'hex', *INT_CODECS)
 NATIVE_SUFFIX = 'le' if sys.byteorder == 'little' else 'be'
+CONTROL_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')
 
 
 def is_printable(text):
     """Tell whether the text is free of control characters."""
-    return all(char >= ' ' or char in '\t\r\n' for char in text)
+    return CONTROL_RE.search(text) is None
+
+
+def detect(raw, integer=False):
+    """Return the codec ``auto`` chooses for ``raw`` and the decoded value.
+
+    Both come together because recognizing a JSON document requires parsing
+    it, which is too slow to do twice.
+    """
+    if integer and len(raw) in (4, 8):
+        return (f'u{len(raw) * 8}-{NATIVE_SUFFIX}',
+                int.from_bytes(raw, sys.byteorder))
+    try:
+        text = raw.decode('utf-8')
+    except UnicodeDecodeError:
+        return 'hex', raw
+    if not is_printable(text):
+        return 'hex', raw
+    if text[:1] in ('{', '['):
+        try:
+            return 'json', json.loads(text)
+        except (ValueError, RecursionError):
+            pass  # Not JSON, or nested too deeply to be read.
+    return 'utf-8', text
 
 
 def resolve_codec(raw, codec, integer=False):
     """Return the concrete codec ``auto`` would choose for ``raw``."""
-    if codec != 'auto':
-        return codec
-    if integer and len(raw) in (4, 8):
-        return f'u{len(raw) * 8}-{NATIVE_SUFFIX}'
-    try:
-        text = raw.decode('utf-8')
-    except UnicodeDecodeError:
-        return 'hex'
-    if not is_printable(text):
-        return 'hex'
-    if text[:1] in ('{', '['):
-        try:
-            json.loads(text)
-            return 'json'
-        except ValueError:
-            pass
-    return 'utf-8'
+    return detect(raw, integer)[0] if codec == 'auto' else codec
 
 
 def decode(raw, codec='auto', integer=False):
     """Convert bytes to a Python value; left as bytes if they do not fit."""
-    concrete = resolve_codec(raw, codec, integer)
-    if concrete == 'hex':
-        return raw if codec == 'auto' else raw.hex()
-    if concrete in INT_CODECS:
-        size, order = INT_CODECS[concrete]
+    if codec == 'auto':
+        return detect(raw, integer)[1]
+    if codec == 'hex':
+        return raw.hex()
+    if codec in INT_CODECS:
+        size, order = INT_CODECS[codec]
         return int.from_bytes(raw, order) if len(raw) == size else raw
     try:
         text = raw.decode('utf-8')
-        return json.loads(text) if concrete == 'json' else text
+        return json.loads(text) if codec == 'json' else text
     except (ValueError, RecursionError):
         return raw
 
@@ -211,6 +224,12 @@ class Page:
     next_pos: tuple | None
     flags: dict
     txnid: int
+    file_id: tuple | None = None
+
+    @property
+    def version(self):
+        """What :meth:`LmdbManager.version` returned when it was read."""
+        return self.file_id, self.txnid
 
 
 @dataclass
@@ -257,6 +276,33 @@ def data_file(path, subdir):
 def lock_file(path, subdir):
     """Lock file of an environment."""
     return Path(path) / LOCK_FILE if subdir else Path(f'{path}-lock')
+
+
+def identify(path):
+    """Tell a file from any other that takes its name; ``None`` if missing."""
+    try:
+        status = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return status.st_dev, status.st_ino
+
+
+def sync_file(path):
+    """Make sure that the contents of a file are on disk."""
+    with open(path, 'r+b') as handle:
+        os.fsync(handle.fileno())
+
+
+def sync_folder(path):
+    """Make sure that the new names in a folder are on disk, if possible."""
+    if os.name != 'posix':
+        return
+    with suppress(OSError):  # Some file systems do not support it.
+        descriptor = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
 
 
 def is_dump(path):
@@ -468,6 +514,7 @@ class LmdbManager:
         self.path = None
         self.subdir = True
         self.readonly = False
+        self.file_id = None
         self._options = {}
         self._stale = False
 
@@ -506,11 +553,19 @@ class LmdbManager:
         self._persist_map_size()
 
     def _open_env(self, path, subdir, readonly=False, **options):
-        try:
-            self.env = lmdb.open(str(path), subdir=subdir,
-                                 readonly=readonly, lock=True, **options)
-        except lmdb.Error as exc:
-            raise ManagerError(f'Could not open {path}: {exc}') from exc
+        data = data_file(path, subdir)
+        while True:
+            before = identify(data)
+            try:
+                env = lmdb.open(str(path), subdir=subdir,
+                                readonly=readonly, lock=True, **options)
+            except lmdb.Error as exc:
+                raise ManagerError(f'Could not open {path}: {exc}') from exc
+            self.file_id = identify(data)
+            if options['create'] or before == self.file_id:
+                break
+            env.close()  # Replaced meanwhile: which one was opened?
+        self.env = env
         self._stale = False
         self.path, self.subdir, self.readonly = path, subdir, readonly
         self._options = {'path': path, 'readonly': readonly,
@@ -518,25 +573,46 @@ class LmdbManager:
 
     def close(self):
         """Close the environment."""
+        self._stale = False
         if self.env is not None:
             self.env.close()
             self.env = None
 
     # -- Transactions ------------------------------------------------------
 
-    def _begin(self, write):
-        if self.env is None:
+    def _update_env(self):
+        """Reopen the environment if it is stale or its file was replaced."""
+        if self.env is None and not self._stale:
             raise ManagerError('No database is open')
+        data = data_file(self.path, self.subdir)
+        file_id = identify(data)
+        if file_id is None:
+            raise ManagerError(f'{data} no longer exists')
+        if self._stale or file_id != self.file_id:
+            try:
+                self.open(**self._options)
+            except ManagerError:
+                # The new file may be incomplete: try again the next time.
+                self._stale = True
+                raise
+
+    def _begin(self, write):
         if write and self.readonly:
             raise ManagerError('The database is open read-only')
-        if self._stale:
-            self.open(**self._options)
-        try:
-            return self.env.begin(write=write)
-        except lmdb.MapResizedError:
-            # Another application grew the map: adopt its size.
-            self.env.set_mapsize(0)
-            return self.env.begin(write=write)
+        while True:
+            self._update_env()
+            try:
+                txn = self.env.begin(write=write)
+            except lmdb.MapResizedError:
+                # Another application grew the map: adopt its size.
+                self.env.set_mapsize(0)
+                txn = self.env.begin(write=write)
+            # The file may have been replaced while waiting for the lock, and
+            # what is written to the old one would be lost.
+            if not write or self.file_id == identify(
+                    data_file(self.path, self.subdir)):
+                return txn
+            txn.abort()
 
     @contextmanager
     def read(self):
@@ -645,7 +721,9 @@ class LmdbManager:
         with self.read() as txn:
             database = open_table(self.env, txn, name)
             flags = table_flags(database, txn)
-            if start is None and prefix:
+            # Sorted from the last byte, the keys with a prefix are scattered.
+            contiguous = not flags['reverse_key']
+            if start is None and prefix and contiguous:
                 start = (prefix, None)
             with txn.cursor(database) as cursor:
                 found = seek(cursor, start, flags['dupsort'])
@@ -654,7 +732,10 @@ class LmdbManager:
                         raise CancelledError('Read cancelled')
                     key, value = cursor.item()
                     if not key.startswith(prefix):
-                        break
+                        if contiguous:
+                            break
+                        found = cursor.next()
+                        continue
                     if name is None and is_subdb(self.env, txn, key, value):
                         found = cursor.next()
                         continue
@@ -668,7 +749,7 @@ class LmdbManager:
                     records.append((key, value))
                     size += len(key) + len(value)
                     found = cursor.next()
-            return Page(records, next_pos, flags, txn.id())
+            return Page(records, next_pos, flags, txn.id(), self.file_id)
 
     def save_record(self, name, key, value, original=None, force=False):
         """Insert or modify a record.
@@ -828,6 +909,17 @@ class LmdbManager:
         """Last transaction committed by any process."""
         return self.env.info()['last_txnid']
 
+    def version(self):
+        """Tell whether anything has changed: data file and transaction.
+
+        The file is ``None`` if it is missing. One that has not been opened
+        yet has transaction 0; the next operation opens it.
+        """
+        file_id = identify(data_file(self.path, self.subdir))
+        if self.env is None or file_id != self.file_id:
+            return file_id, 0
+        return file_id, self.last_txnid()
+
     def stats(self):
         """Statistics of the environment and its tables."""
         with self.read() as txn:
@@ -849,16 +941,19 @@ class LmdbManager:
 
     def readers(self):
         """Reader table, as described by LMDB."""
+        self._update_env()
         return self.env.readers()
 
     def clean_readers(self):
         """Release the readers of dead processes."""
+        self._update_env()
         return self.env.reader_check()
 
     def sync(self):
         """Force a flush to disk."""
         if self.readonly:
             raise ManagerError('The database is open read-only')
+        self._update_env()
         self.env.sync(True)
 
     def resize(self, map_size):
@@ -869,6 +964,8 @@ class LmdbManager:
         """
         if self.readonly:
             raise ManagerError('The database is open read-only')
+        # Now, because reopening it later would undo the new size.
+        self._update_env()
         info = self.env.info()
         used = (info['last_pgno'] + 1) * self.env.stat()['psize']
         if map_size < used:
@@ -918,6 +1015,7 @@ class LmdbManager:
                                'compacted copy')
         if self.readonly:
             raise ManagerError('The database is open read-only')
+        self._update_env()
         options = self._options
         data = data_file(self.path, self.subdir)
         lock = lock_file(self.path, self.subdir)
@@ -948,7 +1046,9 @@ class LmdbManager:
                     os.link(data, keep)
                 except OSError:
                     shutil.copy2(data, keep)
+                    sync_file(keep)
                 os.replace(partial, data)
+                sync_folder(data.parent)
                 # The lock file describes the previous database. Once empty,
                 # the next process to open the database rebuilds it. A
                 # process opening it right now gets an error and must retry,
@@ -1015,12 +1115,18 @@ def copy_env(env, target, subdir, compact):
                        max_dbs=DEFAULT_MAX_DBS) as copy:
             with copy.begin() as txn:
                 table_names(copy, txn)
+        # Before giving it its name: after a power cut, a file could have the
+        # final name without all its contents.
+        sync_file(copied)
+        if copied is not partial:
+            sync_folder(partial)
         if subdir:
             if copied is partial:
                 raise ManagerError('Unsupported copy type')
             os.replace(partial, target)
         else:
             os.replace(copied, target)
+        sync_folder(target.parent)
     except lmdb.Error as exc:
         raise ManagerError(f'The copy failed: {exc}') from exc
     finally:
@@ -1042,9 +1148,18 @@ def restore_to(source, target, map_size=DEFAULT_MAP_SIZE):
                 line = handle.readline()
                 if line.startswith(b'mapsize='):
                     map_size = int(line.partition(b'=')[2])
+        map_size = max(map_size, MIN_RESTORE_MAP_SIZE)
         try:
             manager.create(target, map_size=map_size)
-            manager.restore(source)
+            while True:
+                try:
+                    manager.restore(source)
+                    break
+                except lmdb.MapFullError:
+                    # The size in the dump is only a hint. Nobody else uses
+                    # the new database, so it can grow without asking.
+                    map_size *= 2
+                    manager.resize(map_size)
         except Exception:
             manager.close()
             shutil.rmtree(target, ignore_errors=True)

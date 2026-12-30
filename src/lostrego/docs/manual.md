@@ -177,7 +177,8 @@ query such as `key >= 100`.
 distinguishing upper and lower case. It searches the text as shown with the
 chosen *Value* format, including the part that does not fit in the cell.
 
-The key filter is immediate. The value filter has to read the records one by
+The key filter is immediate, except in a *reverse_key* table, where it reads
+the whole table. The value filter has to read the records one by
 one, up to the whole table if there are few matches; adding a key prefix
 narrows the search. Changing or clearing a filter interrupts a search in
 progress.
@@ -204,7 +205,8 @@ too.
    an integer.
 2. If it is not valid UTF-8, or has control characters, it is shown as bytes:
    `0x00ff`.
-3. If it starts with `{` or `[` and is valid JSON, it is JSON.
+3. If it starts with `{` or `[` and is valid JSON, it is JSON, unless it is
+   nested too deeply to be read.
 4. Otherwise it is text.
 
 Data that does not fit the chosen format is shown as bytes.
@@ -221,6 +223,9 @@ document indented. It is only for viewing: the value cannot be edited while it
 is chosen, and accepting saves the value as it was, not the indented text. To
 edit, choose another format. If the value is not valid JSON, it is shown
 unchanged.
+
+In read-only mode the button is called *View…*. It opens the same form, where
+you can change the format but not the data.
 
 *Delete* removes the selected records after asking; several can be selected
 with Ctrl or Shift.
@@ -241,6 +246,11 @@ number of the last transaction. If it has changed:
 - with *Auto-refresh* ticked, it reloads the page, keeping your selection;
 - otherwise, the status bar says *The database has changed*, and you decide
   when to press *Refresh*.
+
+It also notices if another program puts a different data file in the same
+place, for example when restoring a backup or compacting. The new file is
+opened and the log says so. Any operation checks it first, so nothing is
+written to the old file. If the file is missing, the status bar warns you.
 
 ## Query tab
 
@@ -526,7 +536,8 @@ tab. Fields that are JSON documents can be shown as `json` or, indented, as
 `json formatted`.
 
 *Export…* saves the result shown. As CSV, the values are written as you see
-them; as JSON, numbers, lists and documents keep their type.
+them; as JSON, numbers, lists and documents keep their type, and columns with
+a repeated name get a number: `key`, `key_2`.
 
 ### Deleting with a query
 
@@ -554,17 +565,21 @@ These conditions narrow the scan, alone or joined with `AND`:
 - `key` with `=`, `<`, `<=`, `>`, `>=` or `BETWEEN`
 - `key PREFIX 'text'`
 - `key LIKE 'text%'`, up to the first `%` or `_`
+- `key IN ('a', 'b')`, or several `key =` joined with `OR`, which go straight
+  to each key
 
 The other side has to be a literal, not a calculation.
 
-These do not: anything joined with `OR`, `IN`, `NOT`, `!=`, `CONTAINS`,
-`ILIKE`, `MATCHES`, or conditions on `value` or `size`. In a *reverse_key*
+These do not: anything else joined with `OR`, `NOT`, `!=`, `CONTAINS`, `ILIKE`, `MATCHES`, or conditions on `value` or `size`. In a *reverse_key*
 table nothing does. With integer keys, numbers narrow the scan if the order of
 the bytes matches that of the numbers: native integers in an *integerkey*
 table, or a big-endian format in a normal one.
 
 If an `AND` has one fast condition, the rest are only checked within that
 range, so adding a condition on `key` speeds up any query.
+
+`SELECT COUNT(*) FROM table`, without `WHERE`, is immediate, because LMDB keeps
+the count. In `@main` it reads the records, to leave out the tables.
 
 ## Backups
 
@@ -611,7 +626,9 @@ merge mode, and always for `@main`, the options must match.
 
 *Make a backup first* is ticked by default; it asks where to leave it.
 
-**To a new path.** It creates a new database and offers to open it.
+**To a new path.** It creates a new database and offers to open it. If a dump
+does not fit in the maximum size it declares, the new database gets a larger
+one.
 
 ## Maintenance tab
 
@@ -737,6 +754,7 @@ settings, move the file to the new folder.
 | `MDB_READERS_FULL` | No reader slots left. Use *Readers* to release those of dead processes. |
 | `MDB_BAD_VALSIZE` | A key longer than 511 bytes, a value longer than that in a *dupsort* table, or a wrong size in one of integers. |
 | *Table … no longer exists* | Another application has dropped it. The list is refreshed. |
+| *… no longer exists*, about the data file | Another program has deleted or moved it. If it comes back, press *Refresh*. |
 | *Another application has the database open*, when compacting | Close the others, or make a backup, which is compacted. |
 | The file is huge but there is little data | Free pages. Look at *Reusable*, and see [Readers and the growing file](#readers-and-the-growing-file). |
 | The file does not shrink after deleting | It is normal in LMDB. Use *Compact…*. |
@@ -751,6 +769,9 @@ settings, move the file to the new folder.
 - **Never delete the lock file while the database is in use.** A process that
   opens it afterwards would create another one and would not see the locks of
   the previous ones.
+- **Do not overwrite the data file while the database is in use**, with `cp`
+  for example. Use *Restore…*. If it has to be replaced, close the
+  applications first and move the new file into place.
 - **Backups, dumps, checks and long queries hold a snapshot.** While they run,
   the file can grow if others are writing.
 

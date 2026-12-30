@@ -136,6 +136,16 @@ def test_page_value_filter(db):
         db.page('people', contains=('nothing', 'auto'), cancel=cancel)
 
 
+def test_reverse_key_prefix(db):
+    """In a reverse_key table the keys with a prefix are not together."""
+    db.create_table('reverse', reverse_key=True)
+    for key in (b'ab1', b'zz0', b'ab9', b'ab2', b'b'):
+        db.save_record('reverse', key, b'x')
+    for limit in (1, 2, 10):
+        found = all_pages(db, 'reverse', prefix=b'ab', limit=limit)
+        assert [key for key, _ in found] == [b'ab1', b'ab2', b'ab9']
+
+
 def test_page_survives_deleted_position(db):
     """The next page works even if its first record disappears."""
     first = db.page('tags', limit=700)
@@ -409,6 +419,26 @@ def test_restore_to_new_path(db, tmp_path, kind):
     other.close()
 
 
+@pytest.mark.parametrize('size', [1, 1024 ** 2])
+def test_restore_dump_with_small_map(db, tmp_path, size):
+    """The new database grows if the size in the dump is not enough."""
+    with db.write() as txn:
+        table = core.open_table(db.env, txn, 'people')
+        for index in range(3000):
+            txn.put(b'q:%05d' % index, b'x' * 1000, db=table)
+    source = tmp_path / 'dump.txt'
+    db.dump(source)
+    old = b'mapsize=%d\n' % (16 * MIB)
+    content = source.read_bytes()
+    assert old in content
+    source.write_bytes(content.replace(old, b'mapsize=%d\n' % size))
+    core.restore_to(source, tmp_path / 'new')
+    other = core.LmdbManager()
+    other.open(tmp_path / 'new', readonly=True)
+    assert snapshot(other) == snapshot(db)
+    other.close()
+
+
 @pytest.mark.skipif(not shutil.which('mdb_load'), reason='lmdb-utils missing')
 def test_official_tools(db, tmp_path):
     """mdb_dump and mdb_load understand the dumps, and vice versa."""
@@ -564,7 +594,7 @@ def test_range_matches_full_scan(db):
                              ('tags', "'a'")):
             text = f'SELECT COUNT(*) FROM {table} WHERE key {operator} '
             fast = run(db, text + value)
-            slow = run(db, text + f'{value} OR key {operator} {value}')
+            slow = run(db, text + f'{value} OR size < 0')
             assert fast.rows == slow.rows
             assert not slow.ranged
 
@@ -667,3 +697,135 @@ def test_codecs():
         core.encode('-1', 'u32-be')
     with pytest.raises(ValueError):
         core.encode('{', 'json')
+
+
+@pytest.mark.parametrize('raw, integer, codec, value', [
+    (b'text\t\r\n', False, 'utf-8', 'text\t\r\n'),
+    ('ñ\x7f\x85'.encode(), False, 'utf-8', 'ñ\x7f\x85'),
+    (b'a\x00', False, 'hex', b'a\x00'),
+    (b'a\x1f', False, 'hex', b'a\x1f'),
+    (b'\xff', False, 'hex', b'\xff'),
+    (b'{"a": 1}', False, 'json', {'a': 1}),
+    (b'[bad', False, 'utf-8', '[bad'),
+    (b'12', False, 'utf-8', '12'),
+    ((7).to_bytes(4, sys.byteorder), True, f'u32-{core.NATIVE_SUFFIX}', 7),
+    (b'abc', True, 'utf-8', 'abc'),
+    # Too deep to be read as JSON.
+    (b'[' * 200000, False, 'utf-8', '[' * 200000),
+    (b'[' * 200000 + b']' * 200000, False, 'utf-8',
+     '[' * 200000 + ']' * 200000),
+], ids=range(12))
+def test_auto_codec(raw, integer, codec, value):
+    """The detected codec and the decoded value agree."""
+    assert core.resolve_codec(raw, 'auto', integer) == codec
+    assert core.decode(raw, 'auto', integer) == value
+
+
+# -- Data file replaced by another program ---------------------------------
+
+def make_replacement(tmp_path, records):
+    """Data file of another database, ready to be moved."""
+    other = core.LmdbManager()
+    other.create(tmp_path / 'other', map_size=16 * MIB)
+    other.create_table('people')
+    for key, value in records:
+        other.save_record('people', key, value)
+    other.close()
+    return tmp_path / 'other' / core.DATA_FILE
+
+
+def test_replaced_file(db, tmp_path):
+    """Reads and writes go to the file that is now in its place."""
+    before = db.version()
+    assert db.page('people').version == before
+    make_replacement(tmp_path, [(b'new', b'1')]).replace(
+        db.path / core.DATA_FILE)
+    assert db.version() != before
+    assert db.page('people').records == [(b'new', b'1')]
+    assert db.version() == db.page('people').version != before
+    (tmp_path / 'again').mkdir()
+    make_replacement(tmp_path / 'again', []).replace(
+        db.path / core.DATA_FILE)
+    db.save_record('people', b'mine', b'2')
+    db.close()
+    other = core.LmdbManager()
+    other.open(tmp_path / 'db', readonly=True)
+    assert other.page('people').records == [(b'mine', b'2')]
+    other.close()
+
+
+def test_replaced_while_waiting_to_write(db, tmp_path, monkeypatch):
+    """What is written after waiting for the lock is not lost."""
+    source = make_replacement(tmp_path, [])
+    db.tables()
+    identify, calls = core.identify, []
+
+    def replace_later(path):
+        calls.append(path)
+        if len(calls) == 2:  # Just after getting the lock.
+            source.replace(path)
+        return identify(path)
+
+    monkeypatch.setattr(core, 'identify', replace_later)
+    db.save_record('people', b'mine', b'2')
+    assert not source.exists()
+    db.close()
+    db.open(tmp_path / 'db')
+    assert db.page('people').records == [(b'mine', b'2')]
+
+
+def test_missing_and_invalid_file(db, tmp_path):
+    """Nothing is written without a file, and a valid one is picked up."""
+    data, away = db.path / core.DATA_FILE, tmp_path / 'away'
+    before = db.version()
+    data.rename(away)
+    assert db.version() == (None, 0)
+    for operation in (db.stats, lambda: db.save_record('people', b'k', b'v')):
+        with pytest.raises(core.ManagerError, match='no longer exists'):
+            operation()
+    data.write_bytes(b'incomplete' * 1000)
+    for _ in range(2):
+        with pytest.raises(core.ManagerError, match='Could not open'):
+            db.stats()
+        assert db.version() == (core.identify(data), 0)
+    data.unlink()
+    away.rename(data)
+    assert len(all_pages(db, 'people')) == 1200
+    assert db.version() == before
+    db.close()
+    with pytest.raises(core.ManagerError, match='No database is open'):
+        db.stats()
+
+
+def test_resize_after_writing(db):
+    """The new size is kept even if the environment had to be reopened."""
+    db.save_record('people', b'k', b'v')
+    db.resize(32 * MIB)
+    assert db.stats().map_size == 32 * MIB
+
+
+@pytest.mark.parametrize('operation', ['backup', 'compact'])
+def test_copies_reach_the_disk_first(db, tmp_path, monkeypatch, operation):
+    """A copy is flushed before it takes its final name."""
+    events, fsync, replace = [], core.os.fsync, core.os.replace
+
+    def spy_fsync(descriptor):
+        events.append(core.os.fstat(descriptor).st_ino)
+        fsync(descriptor)
+
+    def spy_replace(source, target):
+        events.append('replace')
+        replace(source, target)
+
+    monkeypatch.setattr(core.os, 'fsync', spy_fsync)
+    monkeypatch.setattr(core.os, 'replace', spy_replace)
+    if operation == 'backup':
+        folder = db.backup(tmp_path / 'backups')
+    else:
+        db.compact_in_place()
+        folder = db.path
+    data = (folder / core.DATA_FILE).stat().st_ino
+    assert events.index(data) < events.index('replace')
+    last = len(events) - 1 - events[::-1].index('replace')
+    assert folder.parent.stat().st_ino in events[last:] or (
+        folder.stat().st_ino in events[last:])

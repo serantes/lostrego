@@ -6,16 +6,16 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QListWidget,
     QListWidgetItem,
-    QPlainTextEdit,
 )
 
 from .completion import find_context
+from .widgets import TextEdit
 
 MAX_VISIBLE = 10
 MIN_LETTERS = 2  # Of a word, to suggest without being asked.
 
 
-class QueryEdit(QPlainTextEdit):
+class QueryEdit(TextEdit):
     """Text editor with a list of suggestions under the cursor.
 
     The list never takes the focus, so typing goes on as usual while it is

@@ -67,6 +67,8 @@ from .widgets import (
     make_codec_combo,
     make_grid,
     make_icon_button,
+    plain_tooltip,
+    unique_names,
 )
 from .worker import Job, Worker
 
@@ -74,6 +76,7 @@ WINDOW_TITLE = f'{APP_NAME} {__version__}'
 DEFAULT_HISTORY_SIZE = 15
 MAX_RECENT_QUERIES = 50
 SLOW_JOB_SECONDS = 1.0
+MISSING_FILE = '● The data file no longer exists'
 
 QUERY_HELP = '''<p><b>Syntax</b></p>
 <pre>SELECT [DISTINCT] * | expression [AS name], ...
@@ -103,9 +106,37 @@ double quotes.</p>
 <pre>SELECT value.city AS "City", COUNT(*) AS people FROM people
   WHERE key PREFIX 'p:' AND value.age &gt;= 18
   GROUP BY value.city ORDER BY people DESC, "City" LIMIT 50</pre>
-<p>Conditions on key joined with AND are fast. Anything else scans the
-whole table.</p>
+<p>Conditions on key joined with AND, key IN (...) and COUNT(*) without WHERE
+are fast. Anything else scans the whole table.</p>
 <p><b>Ctrl+Space</b> suggests tables, fields and keywords.</p>'''
+
+
+def format_page(page, codecs, cancel):
+    """Texts of a page of records; it runs in the worker thread.
+
+    With large values it takes a while, so it stops if ``cancel`` is set.
+    """
+    rows = []
+    for key, value in page.records:
+        if cancel.is_set():
+            raise core.CancelledError('Read cancelled')
+        rows.append([
+            core.display(core.decode(key, codecs[0],
+                                     page.flags['integerkey'])),
+            core.display(core.decode(value, codecs[1],
+                                     page.flags['integerdup'])),
+            format_size(len(value))])
+    return rows
+
+
+def format_result(result, cancel):
+    """Texts of the result of a query; it runs in the worker thread."""
+    rows = []
+    for row in result.rows:
+        if cancel.is_set():
+            raise core.CancelledError('Query cancelled')
+        rows.append([core.display(value) for value in row])
+    return rows
 
 
 class MainWindow(QMainWindow):
@@ -130,11 +161,12 @@ class MainWindow(QMainWindow):
         self.db_path = ''
         self.tables = {}
         self.table = None
-        self.shown_txnid = 0
+        self.shown_version = None
         self.page = None
         self.positions = [None]
         self.page_filter = (b'', None)
         self.page_cancel = threading.Event()
+        self.page_loading = False
         self.codecs = {}
         self.result = None
         self.manual = None
@@ -513,7 +545,7 @@ class MainWindow(QMainWindow):
                 ('export', 'Export result…', self.export_button, []),
                 ('save_query', 'Save query…', self.save_button, ['Ctrl+S']),
                 ('add', 'Add record…', self.add_button, []),
-                ('edit', 'Edit record…', self.edit_button, []),
+                ('edit', 'Edit or view record…', self.edit_button, []),
                 ('delete', 'Delete records', self.delete_button, []),
                 ('previous', 'Previous page', self.previous_button, []),
                 ('next', 'Next page', self.next_button, [])):
@@ -595,9 +627,12 @@ class MainWindow(QMainWindow):
         self.pending.remove(job)
         self.update_progress()
         # Ignore requests made for a database that is no longer open.
-        if job.done and job.generation == self.generation:
-            job.done(result)
-        self.update_state()
+        try:
+            if job.done and job.generation == self.generation:
+                job.done(result)
+        finally:
+            # Whatever happens, the controls must not stay disabled.
+            self.update_state()
 
     def job_failed(self, job, error):
         """Report the error of a job."""
@@ -672,7 +707,8 @@ class MainWindow(QMainWindow):
         self.table_button.setEnabled(writable)
         self.menu_button.setEnabled(ready)
         self.add_button.setEnabled(writable and self.page is not None)
-        self.edit_button.setEnabled(writable and selected == 1)
+        self.edit_button.setText('View…' if self.readonly else 'Edit…')
+        self.edit_button.setEnabled(ready and selected == 1)
         self.delete_button.setEnabled(writable and selected > 0)
         self.previous_button.setEnabled(ready and len(self.positions) > 1)
         self.next_button.setEnabled(
@@ -843,12 +879,16 @@ class MainWindow(QMainWindow):
         self.db_path, self.tables, self.table = '', {}, None
         self.remember_last()
         self.page, self.positions = None, [None]
+        self.page_loading = False
         self.page_filter, self.codecs = (b'', None), {}
         self.result = None
         self.members, self.members_asked = {}, set()
         self.query_edit.hide_popup()
-        self.shown_txnid = 0
+        self.shown_version = None
+        # While it is emptied, the tree would select the remaining tables.
+        self.tree.blockSignals(True)
         self.tree.clear()
+        self.tree.blockSignals(False)
         self.data_model.load([], [])
         self.query_model.load([], [])
         self.stats_table.setRowCount(0)
@@ -873,6 +913,9 @@ class MainWindow(QMainWindow):
         """Show the table list and the statistics."""
         self.show_stats(stats)
         previous = self.table
+        current = self.tree.currentItem()
+        marked = current and current.data(0, Qt.ItemDataRole.UserRole)
+        scroll = self.tree.verticalScrollBar().value()
         self.tables = {table.name: table for table in stats.tables}
         self.tree.blockSignals(True)
         self.tree.clear()
@@ -894,6 +937,9 @@ class MainWindow(QMainWindow):
         self.tree.setCurrentItem(selected)
         self.tree.blockSignals(False)
         name = selected.data(0, Qt.ItemDataRole.UserRole)[0]
+        if marked and marked[0] == name:
+            # Selecting it scrolled the list; leave it where the user had it.
+            self.tree.verticalScrollBar().setValue(scroll)
         if self.page is None or name != previous:
             self.select_table(name)
         else:
@@ -1020,27 +1066,41 @@ class MainWindow(QMainWindow):
 
     # -- Records -----------------------------------------------------------
 
-    def load_page(self, quiet=False):
-        """Read the current page in a short transaction."""
+    def load_page(self, quiet=False, page=None):
+        """Read the current page in a short transaction and show it.
+
+        Given a ``page`` already read, it is only formatted again.
+        """
         request = (self.table, self.positions[-1], *self.page_filter)
+        codecs = self.current_codecs()
         limit = self.options.page_size
         # A new request makes any earlier one pointless.
         self.page_cancel.set()
         cancel = self.page_cancel = threading.Event()
+        self.page_loading = True
 
-        def done(page):
+        def work():
+            # The transaction is already closed while formatting.
+            current = page or self.manager.page(*request, limit=limit,
+                                                cancel=cancel)
+            return current, format_page(current, codecs, cancel)
+
+        def done(result):
+            if cancel.is_set():
+                return  # Another request has replaced this one.
+            self.page_loading = False
             if request == (self.table, self.positions[-1],
                            *self.page_filter):
-                self.show_page(page)
+                self.show_page(*result)
 
-        self.submit('Read records', lambda: self.manager.page(
-            *request, limit=limit, cancel=cancel), done,
-            self.page_failed, quiet)
+        self.submit('Format records' if page else 'Read records', work, done,
+                    self.page_failed, quiet)
 
     def page_failed(self, error):
         """If another application dropped the table, refresh the list."""
         if isinstance(error, core.CancelledError):
             return True
+        self.page_loading = False
         if isinstance(error, core.ManagerError):
             self.write_log(str(error))
             self.table, self.page = None, None
@@ -1048,17 +1108,21 @@ class MainWindow(QMainWindow):
             return True
         return False
 
-    def show_page(self, page):
-        """Show a page, keeping the selection."""
+    def show_page(self, page, rows):
+        """Show a page and its texts, keeping the selection."""
         records = {self.page.records[row] for row in self.selected_rows()
                    } if self.page else set()
         keys = {record[0] for record in records}
         scroll = self.data_view.verticalScrollBar().value()
         same_page = self.page is not None and records
+        if page is not self.page:
+            self.change_label.clear()
+        if self.page is not None and page.file_id != self.page.file_id:
+            self.write_log('The data file has been replaced; the new one is '
+                           'shown')
         self.page = page
-        self.shown_txnid = page.txnid
-        self.change_label.clear()
-        self.render_page()
+        self.shown_version = page.version
+        self.fill_grid(rows)
         if same_page:
             selection = self.data_view.selectionModel()
             flag = selection.SelectionFlag
@@ -1070,16 +1134,8 @@ class MainWindow(QMainWindow):
             self.data_view.verticalScrollBar().setValue(scroll)
         self.update_state()
 
-    def render_page(self):
-        """Prepare the page texts with the chosen codecs."""
-        page = self.page
-        codecs = self.key_codec.currentText(), self.value_codec.currentText()
-        rows = [[core.display(core.decode(key, codecs[0],
-                                          page.flags['integerkey'])),
-                 core.display(core.decode(value, codecs[1],
-                                          page.flags['integerdup'])),
-                 format_size(len(value))]
-                for key, value in page.records]
+    def fill_grid(self, rows):
+        """Put the texts of the page in the table."""
         self.data_model.load(['Key', 'Value', 'Size'], rows)
         header = self.data_view.horizontalHeader()
         header.setStretchLastSection(False)
@@ -1099,9 +1155,6 @@ class MainWindow(QMainWindow):
         """Change how the data is interpreted."""
         self.codecs[self.table] = (self.key_codec.currentText(),
                                    self.value_codec.currentText())
-        if self.page is not None:
-            self.render_page()
-            self.update_state()
         prefix, contains = self.page_filter
         codec = self.value_codec.currentText()
         if contains and contains[1] != codec:
@@ -1109,6 +1162,10 @@ class MainWindow(QMainWindow):
             self.page_filter = prefix, (contains[0], codec)
             self.positions = [None]
             self.load_page()
+        elif self.page_loading:
+            self.load_page()  # The one on its way has the previous format.
+        elif self.page is not None:
+            self.load_page(page=self.page)
 
     def apply_filter(self):
         """Filter by key prefix and by text in the value."""
@@ -1158,14 +1215,14 @@ class MainWindow(QMainWindow):
             self.save_record(self.table, *dialog.values(), None)
 
     def edit_record(self):
-        """Edit the selected record."""
+        """Edit the selected record; in read-only mode, only show it."""
         if not self.edit_button.isEnabled():
             return
         table, page = self.table, self.page
         record = page.records[self.selected_rows()[0]]
         dialog = RecordDialog(self.current_codecs(), page.flags, record,
-                              self)
-        if dialog.exec() and dialog.values() != record:
+                              self, self.readonly)
+        if dialog.exec() and not self.readonly and dialog.values() != record:
             self.save_record(table, *dialog.values(), record)
 
     def save_record(self, table, key, value, original, force=False):
@@ -1208,14 +1265,20 @@ class MainWindow(QMainWindow):
         """Check whether any process has committed a transaction."""
         modal = QApplication.activeModalWidget() is not None
         if self.is_open and not self.pending and not modal:
-            self.submit('Watch', self.manager.last_txnid, self.show_change,
+            self.submit('Watch', self.manager.version, self.show_change,
                         quiet=True)
 
-    def show_change(self, txnid):
+    def show_change(self, version):
         """Announce the changes or load them."""
-        if self.page is None or txnid == self.shown_txnid:
+        if self.page is None:
             return
-        if self.auto_refresh.isChecked():
+        if version == self.shown_version:
+            if self.change_label.text() == MISSING_FILE:
+                self.change_label.clear()  # The same file is back.
+        elif version[0] is None:
+            # Perhaps only for a moment, while it is being replaced.
+            self.change_label.setText(MISSING_FILE)
+        elif self.auto_refresh.isChecked():
             self.refresh(quiet=True)
         else:
             self.change_label.setText('● The database has changed')
@@ -1240,7 +1303,7 @@ class MainWindow(QMainWindow):
         self.query_list.clear()
         for text in self.recent_queries():
             item = QListWidgetItem(' '.join(text.split()))
-            item.setToolTip(text)
+            item.setToolTip(plain_tooltip(text))
             item.setData(Qt.ItemDataRole.UserRole, text)
             self.query_list.addItem(item)
         self.forget_button.setEnabled(False)
@@ -1305,7 +1368,7 @@ class MainWindow(QMainWindow):
         for name, text in sorted(self.saved_queries().items(),
                                  key=lambda item: item[0].casefold()):
             item = QListWidgetItem(name)
-            item.setToolTip(text)
+            item.setToolTip(plain_tooltip(text))
             self.saved_list.addItem(item)
             if name == current:
                 self.saved_list.setCurrentItem(item)
@@ -1394,10 +1457,10 @@ class MainWindow(QMainWindow):
         """
         codec = self.codecs.get(table, ('auto', 'auto'))[1]
         source = table, codec
-        txnid, members = self.members.get(source, (None, {}))
-        if txnid != self.shown_txnid and source not in self.members_asked:
+        version, members = self.members.get(source, (None, {}))
+        if version != self.shown_version and source not in self.members_asked:
             self.members_asked.add(source)
-            current = self.shown_txnid
+            current = self.shown_version
 
             def done(result):
                 self.members_asked.discard(source)
@@ -1432,12 +1495,14 @@ class MainWindow(QMainWindow):
                 self.query_failed)
             return
 
-        def done(result):
-            self.show_result(result, time.monotonic() - start)
+        def work():
+            result = query_language.execute(self.manager, query, codecs,
+                                            self.cancel)
+            elapsed = time.monotonic() - start
+            return result, format_result(result, self.cancel), elapsed
 
-        self.submit('Query', lambda: query_language.execute(
-            self.manager, query, codecs, self.cancel), done,
-            self.query_failed)
+        self.submit('Query', work, lambda shown: self.show_result(*shown),
+                    self.query_failed)
 
     def query_failed(self, error):
         """Show the error next to the query."""
@@ -1446,14 +1511,13 @@ class MainWindow(QMainWindow):
         self.query_label.setText(str(error))
         return True
 
-    def show_result(self, result, elapsed):
-        """Show the result of a query."""
+    def show_result(self, result, rows, elapsed):
+        """Show the result of a query and its texts."""
         self.result = result
-        self.query_model.load(result.columns, [
-            [core.display(value) for value in row] for row in result.rows])
+        self.query_model.load(result.columns, rows)
         text = (f'{len(result.rows)} rows · {result.scanned} records '
                 f'read · {elapsed * 1000:.0f} ms')
-        if not result.ranged:
+        if not (result.ranged or result.counted):
             text += ' · not narrowed by key'
         if result.truncated:
             text += ' · there are more; add LIMIT to see them'
@@ -1497,9 +1561,21 @@ class MainWindow(QMainWindow):
         if not path:
             return
         try:
-            with open(path, 'w', encoding='utf-8', newline='') as handle:
-                if path.lower().endswith('.json'):
-                    json.dump([dict(zip(self.result.columns, row))
+            self.write_result(Path(path))
+        except (OSError, ValueError, RecursionError) as exc:
+            QMessageBox.critical(self, 'Export', str(exc))
+
+    def write_result(self, path):
+        """Write the result; an existing file is only replaced at the end."""
+        partial = path.with_name(path.name + '.partial')
+        try:
+            # A lone surrogate, which JSON allows, cannot be written as UTF-8;
+            # with this option it is written like in JSON: \ud800.
+            with open(partial, 'w', encoding='utf-8', newline='',
+                      errors='backslashreplace') as handle:
+                if path.suffix.lower() == '.json':
+                    names = unique_names(self.result.columns)
+                    json.dump([dict(zip(names, row))
                                for row in self.result.rows], handle,
                               ensure_ascii=False, indent=2,
                               default=core.display)
@@ -1507,8 +1583,9 @@ class MainWindow(QMainWindow):
                     writer = csv.writer(handle)
                     writer.writerow(self.result.columns)
                     writer.writerows(self.query_model.rows)
-        except OSError as exc:
-            QMessageBox.critical(self, 'Export', str(exc))
+            os.replace(partial, path)
+        finally:
+            partial.unlink(missing_ok=True)
 
     def show_help(self):
         """Syntax help."""
