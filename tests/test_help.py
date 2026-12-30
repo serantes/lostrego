@@ -6,6 +6,7 @@ import pytest
 from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from conftest import CONFIG_HOME
 from lostrego import __version__, app, core, help, query
 from lostrego.constants import MANUAL_PATH
 from lostrego.main_window import MainWindow
@@ -79,3 +80,8 @@ def test_about(window, monkeypatch):
     window.show_about()
     assert __version__ in shown[0]
     assert shown[0] == help.about_text()
+
+
+def test_settings_of_the_user_are_not_used(window):
+    """The tests must not read or change the real settings."""
+    assert window.settings.fileName().startswith(CONFIG_HOME)
