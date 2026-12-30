@@ -74,7 +74,8 @@ class FormDialog(QDialog):
 class SettingsDialog(FormDialog):
     """Application settings."""
 
-    def __init__(self, history_size, clear_queries, readonly, parent=None):
+    def __init__(self, history_size, clear_queries, readonly, open_last,
+                 parent=None):
         super().__init__('Settings', parent)
         self.history_size = QSpinBox()
         self.history_size.setRange(0, 100)
@@ -92,6 +93,11 @@ class SettingsDialog(FormDialog):
         self.readonly.setToolTip(
             'It can be changed for each database in the toolbar')
         self.form.addRow('', self.readonly)
+        self.open_last = QCheckBox('Open the last database at startup')
+        self.open_last.setChecked(open_last)
+        self.open_last.setToolTip(
+            'None is opened if you closed it before quitting')
+        self.form.addRow('', self.open_last)
 
 
 class ShortcutsDialog(FormDialog):

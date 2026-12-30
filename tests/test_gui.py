@@ -548,6 +548,53 @@ def test_readonly_disables_changes(window, tmp_path, monkeypatch):
     assert not window.messages
 
 
+def test_open_last(window, tmp_path, monkeypatch):
+    """The database open on exit is opened again, unless it was closed."""
+    app = QApplication.instance()
+    path = str(tmp_path / 'db')
+
+    def choose(value):
+        def accept(dialog):
+            dialog.open_last.setChecked(value)
+            return True
+        monkeypatch.setattr(SettingsDialog, 'exec', accept)
+        window.edit_settings()
+
+    def last():
+        return window.settings.value('last_database')
+
+    def restart(*arguments):
+        """Paths opened by a new window with the same settings."""
+        opened = []
+        monkeypatch.setattr(window, 'options', parse_args(list(arguments)))
+        with monkeypatch.context() as patch:
+            patch.setattr(window, 'open_database', opened.append)
+            window.open_initial()
+        return opened
+
+    assert not window.opens_last() and last() == ''
+    assert restart() == []
+    choose(True)  # Also counts for the database already open.
+    assert restart() == [path]
+    assert restart('--db-path', '/other') == ['/other']
+    window.close_database()
+    settle(app, window)
+    assert restart() == []
+    window.open_database(path)
+    settle(app, window)
+    assert restart() == [path]
+    window.open_database(str(tmp_path / 'missing'))
+    settle(app, window)
+    assert window.messages and restart() == []
+    window.open_database(path)
+    settle(app, window)
+    window.close()
+    monkeypatch.setattr(window, 'close', lambda: True)  # Already closed.
+    assert restart() == [path]
+    choose(False)
+    assert last() == '' and restart() == []
+
+
 def test_row_dialog_fields():
     """Every type of value is shown, whole."""
     app = QApplication.instance() or QApplication([])

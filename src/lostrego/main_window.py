@@ -733,6 +733,15 @@ class MainWindow(QMainWindow):
         """Whether databases are opened read-only by default."""
         return self.settings.value('open_readonly', True, type=bool)
 
+    def opens_last(self):
+        """Whether the database open on exit is opened at startup."""
+        return self.settings.value('open_last', False, type=bool)
+
+    def remember_last(self):
+        """Store the open database, or none, for the next startup."""
+        self.settings.setValue('last_database',
+                               self.db_path if self.opens_last() else '')
+
     def save_recent(self, paths):
         """Store the recent databases, up to the configured number."""
         self.settings.setValue('recent', paths[:self.history_size()])
@@ -741,7 +750,8 @@ class MainWindow(QMainWindow):
         """Change the application settings."""
         dialog = SettingsDialog(self.history_size(),
                                 self.clears_queries(),
-                                self.opens_readonly(), self)
+                                self.opens_readonly(),
+                                self.opens_last(), self)
         if dialog.exec():
             self.settings.setValue('history_size',
                                    dialog.history_size.value())
@@ -751,6 +761,9 @@ class MainWindow(QMainWindow):
             if readonly != self.opens_readonly():
                 self.settings.setValue('open_readonly', readonly)
                 self.open_readonly.setChecked(readonly)
+            self.settings.setValue('open_last',
+                                   dialog.open_last.isChecked())
+            self.remember_last()
             self.save_recent(self.recent())
 
     def fill_recent(self):
@@ -762,6 +775,14 @@ class MainWindow(QMainWindow):
         for path in self.recent():
             self.recent_menu.addAction(
                 path, lambda path=path: self.open_database(path))
+
+    def open_initial(self):
+        """Open the database of the command line or the last one."""
+        path = self.options.db_path
+        if not path and self.opens_last():
+            path = self.settings.value('last_database', '')
+        if path:
+            self.open_database(path)
 
     def open_database(self, path, readonly=None):
         """Open an existing database."""
@@ -804,6 +825,7 @@ class MainWindow(QMainWindow):
         recent = [self.db_path] + [path for path in self.recent()
                                    if path != self.db_path]
         self.save_recent(recent)
+        self.remember_last()
         self.setWindowTitle(f'{Path(self.db_path).name} — {WINDOW_TITLE}')
         self.write_log(f'Opened {self.db_path}')
         self.refresh()
@@ -819,6 +841,7 @@ class MainWindow(QMainWindow):
         self.page_cancel.set()
         self.is_open, self.readonly = False, False
         self.db_path, self.tables, self.table = '', {}, None
+        self.remember_last()
         self.page, self.positions = None, [None]
         self.page_filter, self.codecs = (b'', None), {}
         self.result = None

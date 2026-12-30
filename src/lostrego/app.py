@@ -31,7 +31,8 @@ def parse_args(arguments=None):
     parser.add_argument('--version', action='version',
                         version=f'{APP_NAME} {__version__}')
     parser.add_argument('--db-path', default=DEFAULT_DB_PATH,
-                        help='database to open at startup')
+                        help='database to open at startup, instead of the '
+                             'last one')
     parser.add_argument('--readonly',
                         action=argparse.BooleanOptionalAction,
                         help='open read-only, or not; if omitted, as chosen '
@@ -59,6 +60,5 @@ def main():
     app.setWindowIcon(QIcon.fromTheme(APP_ID, QIcon(str(ICON_PATH))))
     window = MainWindow(options)
     window.show()
-    if options.db_path:
-        window.open_database(options.db_path)
+    window.open_initial()
     return app.exec()

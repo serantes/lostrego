@@ -34,7 +34,7 @@ All of them are optional:
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--db-path` | none | Database to open at startup: a folder or a file |
+| `--db-path` | none, or the last one if so chosen in [Settings](#settings) | Database to open at startup: a folder or a file |
 | `--readonly`, `--no-readonly` | as in [Settings](#settings) | Start with *Open read-only* ticked, or unticked |
 | `--page-size` | 500 | Records shown per page in the *Data* tab |
 | `--max-dbs` | 512 | Maximum number of tables that can be opened |
@@ -688,6 +688,14 @@ queries are never cleared.
 *Open read-only* is ticked when the program starts. It is on by default.
 Changing it also changes the box in the toolbar, but not the open database.
 
+### Opening the last database
+
+*Open the last database at startup*, in the same window, opens the database
+that was open when you quit. It is off by default. If you closed it with
+*File > Close* before quitting, or it could not be opened, none is opened the
+next time. `--db-path` takes precedence. The database is opened read-only or
+not according to the previous setting, not to how it was open.
+
 ### Keyboard shortcuts
 
 *Settings > Keyboard shortcuts…* sets a main and an alternative shortcut for
@@ -711,9 +719,9 @@ buttons only work while their tab is visible.
 ### Where they are stored
 
 On Linux, in `~/.config/iserantes/lostrego/Lostrego.conf`: the history, the
-last queries and whether to clear them, the saved ones,
-whether to open read-only, the shortcuts you have changed and the last
-backup folder.
+last queries, the saved ones, what you choose in *Settings*, the shortcuts you
+have changed, the last backup folder and, if it has to be opened again, the
+last database.
 Nothing is stored in your databases.
 
 Versions up to 0.2.0 used `~/.config/lostrego/Lostrego.conf`. To keep those

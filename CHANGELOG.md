@@ -13,6 +13,8 @@
   default, to clear them on exit.
 - Databases are opened read-only by default. It can be changed in *Settings >
   Settings*, in the toolbar or with `--no-readonly`.
+- A setting, off by default, opens at startup the database that was open on
+  exit.
 - In read-only mode the *Actions* of a table allow querying and dumping it, and
   `DELETE` is rejected before asking for confirmation.
 - The query editor suggests tables, keywords and the fields inside the JSON
