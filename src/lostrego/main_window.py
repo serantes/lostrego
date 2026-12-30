@@ -139,6 +139,16 @@ def format_result(result, cancel):
     return rows
 
 
+def rows_as_json(names, rows):
+    """JSON of some rows: a document, or a list if there are several."""
+    names = unique_names(names)
+    documents = [dict(zip(names, row)) for row in rows]
+    text = json.dumps(documents if len(documents) > 1 else documents[0],
+                      ensure_ascii=False, indent=2, default=core.display)
+    # A lone surrogate cannot be copied, but JSON can express it.
+    return text.encode('utf-8', 'backslashreplace').decode('utf-8')
+
+
 class MainWindow(QMainWindow):
     """Main window."""
 
@@ -333,7 +343,8 @@ class MainWindow(QMainWindow):
         layout.addLayout(row)
 
         self.data_model = GridModel(self)
-        self.data_view = make_grid(self.data_model)
+        self.data_view = make_grid(self.data_model, copied=2)
+        self.add_copy_menu(self.data_view, self.fill_data_menu)
         self.data_view.doubleClicked.connect(lambda _: self.edit_record())
         self.data_view.selectionModel().selectionChanged.connect(
             lambda *_: self.update_state())
@@ -398,6 +409,7 @@ class MainWindow(QMainWindow):
         lower_layout.addLayout(row)
         self.query_model = GridModel(self)
         self.query_view = make_grid(self.query_model)
+        self.add_copy_menu(self.query_view, self.fill_result_menu)
         self.query_view.doubleClicked.connect(lambda _: self.view_row())
         self.query_view.selectionModel().selectionChanged.connect(
             lambda *_: self.update_state())
@@ -1284,12 +1296,88 @@ class MainWindow(QMainWindow):
                         lambda: self.manager.delete_records(table, records),
                         done)
 
+    # -- Copying -----------------------------------------------------------
+
+    def add_copy_menu(self, view, fill):
+        """Give a table a context menu that ``fill`` prepares."""
+        def show(position):
+            menu = QMenu(self)
+            menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            fill(menu)
+            if not menu.isEmpty():
+                menu.popup(view.viewport().mapToGlobal(position))
+
+        view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        view.customContextMenuRequested.connect(show)
+
+    def fill_data_menu(self, menu):
+        """Ways to copy the selected records."""
+        def values():
+            page, codecs = self.page, self.current_codecs()
+            records = [page.records[row]
+                       for row in self.data_view.chosen_rows()]
+            return ['key', 'value'], lambda: [
+                [core.decode(key, codecs[0], page.flags['integerkey']),
+                 core.decode(value, codecs[1], page.flags['integerdup'])]
+                for key, value in records]
+
+        self.fill_copy_menu(menu, self.data_view,
+                            {0: 'Copy key', 1: 'Copy value'}, values)
+
+    def fill_result_menu(self, menu):
+        """Ways to copy the selected rows of the result of a query."""
+        def values():
+            rows = [self.result.rows[row]
+                    for row in self.query_view.chosen_rows()]
+            return self.result.columns, lambda: rows
+
+        column = self.query_view.currentIndex().column()
+        if self.result and column >= 0:
+            name = ' '.join(self.result.columns[column].split())
+            name = name if len(name) <= 40 else name[:40] + '…'
+            self.fill_copy_menu(menu, self.query_view, {
+                column: f'Copy "{name}"'.replace('&', '&&')}, values)
+
+    def fill_copy_menu(self, menu, view, columns, values):
+        """Add the entries common to every table.
+
+        Args:
+            menu: Menu to fill; it stays empty if nothing is selected.
+            view: Table.
+            columns: Text of the entry of each column that can be copied.
+            values: Function that returns the names of the columns and
+                another one, for the worker thread, that returns the rows.
+        """
+        count = len(view.chosen_rows())
+        if not count:
+            return
+        rows = 'row' if count == 1 else f'{count} rows'
+        keys = '\t' + QKeySequence(QKeySequence.StandardKey.Copy).toString(
+            QKeySequence.SequenceFormat.NativeText)
+        current = view.currentIndex().column()
+        for column, text in columns.items():
+            menu.addAction(
+                text + keys * (count == 1 and column == current),
+                lambda column=column: view.copy_column(column))
+        menu.addSeparator()
+        menu.addAction(f'Copy {rows}' + keys * (count > 1), view.copy_rows)
+        # A refresh already on its way may have removed the selected rows.
+        menu.addAction(f'Copy {rows} as JSON', lambda: view.chosen_rows()
+                       and self.copy_json(*values()))
+
+    def copy_json(self, names, read):
+        """Copy rows as JSON, prepared in the worker thread."""
+        self.submit('Copy', lambda: rows_as_json(names, read()),
+                    lambda text: QApplication.clipboard().setText(text))
+
     # -- Changes made by other applications --------------------------------
 
     def check_changes(self):
         """Check whether any process has committed a transaction."""
-        modal = QApplication.activeModalWidget() is not None
-        if self.is_open and not self.pending and not modal:
+        # An open menu acts on the selected rows, which must not change.
+        waiting = (QApplication.activeModalWidget()
+                   or QApplication.activePopupWidget()) is not None
+        if self.is_open and not self.pending and not waiting:
             self.submit('Watch', self.manager.version, self.show_change,
                         quiet=True)
 

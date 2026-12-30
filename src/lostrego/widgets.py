@@ -104,23 +104,59 @@ class GridModel(QAbstractTableModel):
         return section + 1
 
 
+def spreadsheet_cell(text):
+    """Text of a cell, quoted only if it would break the row on pasting."""
+    if text.startswith('"') or any(char in text for char in '\t\r\n'):
+        return '"' + text.replace('"', '""') + '"'
+    return text
+
+
 class GridView(QTableView):
-    """Table view that copies the whole text of the current cell."""
+    """Table view that copies whole texts, not cut to fit the cells.
+
+    Only the first ``copied`` columns are part of a copied row; ``None`` is
+    all of them.
+    """
+
+    def __init__(self, copied=None):
+        super().__init__()
+        self.copied = copied
+
+    def chosen_rows(self):
+        """Numbers of the selected rows, from top to bottom."""
+        return sorted(index.row() for index
+                      in self.selectionModel().selectedRows())
+
+    def copy_lines(self, lines):
+        """Copy some lines; without any, the clipboard is left alone."""
+        if lines:
+            QApplication.clipboard().setText('\n'.join(lines))
+
+    def copy_column(self, column):
+        """Copy a column of the selected rows, one per line."""
+        rows = self.model().rows
+        self.copy_lines([rows[row][column] for row in self.chosen_rows()])
+
+    def copy_rows(self):
+        """Copy the selected rows, ready to paste in a spreadsheet."""
+        rows = self.model().rows
+        self.copy_lines([
+            '\t'.join(map(spreadsheet_cell, rows[row][:self.copied]))
+            for row in self.chosen_rows()])
 
     def keyPressEvent(self, event):  # noqa: N802
-        """Copy; the default would copy the text cut to fit the cell."""
-        index = self.currentIndex()
-        if event.matches(QKeySequence.StandardKey.Copy):
-            if index.isValid():
-                QApplication.clipboard().setText(
-                    self.model().rows[index.row()][index.column()])
-            return
-        super().keyPressEvent(event)
+        """Copy the current cell or, if there are several rows, the rows."""
+        if not event.matches(QKeySequence.StandardKey.Copy):
+            super().keyPressEvent(event)
+        elif len(self.chosen_rows()) > 1:
+            self.copy_rows()
+        elif self.chosen_rows():
+            self.copy_column(self.currentIndex().column())
 
 
-def make_grid(model):
+def make_grid(model, copied=None):
     """Table view with the common settings."""
-    view = GridView()
+    view = GridView(copied)
     view.setModel(model)
     view.setAlternatingRowColors(True)
     view.setWordWrap(False)

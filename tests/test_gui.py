@@ -1174,3 +1174,128 @@ def test_quit_cancels_after_asking(window, tmp_path, monkeypatch):
     window.close()
     assert asked == ['Quit'] and window.worker.isFinished()
     assert not list((tmp_path / 'out').glob('*'))
+
+
+def entries(fill):
+    """Entries of a menu, by their text without the shortcut."""
+    menu = QMenu()
+    fill(menu)
+    actions = {action.text().partition('\t')[0]: action
+               for action in menu.actions() if not action.isSeparator()}
+    shortcut = [action.text().partition('\t')[0]
+                for action in menu.actions() if '\t' in action.text()]
+    return menu, actions, shortcut
+
+
+def select_rows(view, rows, column):
+    """Select rows in the given order; the last one is the current."""
+    selection = view.selectionModel()
+    flags = selection.SelectionFlag
+    selection.clearSelection()
+    for row in rows:
+        selection.setCurrentIndex(view.model().index(row, column),
+                                  flags.Select | flags.Rows)
+
+
+def test_copy_records(window):
+    """The menu of the records copies keys, values and rows."""
+    app = QApplication.instance()
+    clipboard, view = app.clipboard(), window.data_view
+
+    def save():
+        for key, value in ((b'a1', b'x' * 1000), (b'a2', b'one\ttwo\n"3"'),
+                           (b'a3', b'\x00\xff')):
+            window.manager.save_record('people', key, value)
+
+    window.submit('Save', save)
+    window.refresh()
+    settle(app, window)
+    view.clearSelection()
+    assert not entries(window.fill_data_menu)[1]
+
+    select_rows(view, [0], 1)
+    menu, actions, shortcut = entries(window.fill_data_menu)
+    assert list(actions) == ['Copy key', 'Copy value', 'Copy row',
+                             'Copy row as JSON']
+    assert shortcut == ['Copy value']
+    actions['Copy key'].trigger()
+    assert clipboard.text() == 'a1'
+    actions['Copy value'].trigger()
+    assert clipboard.text() == 'x' * 1000
+    actions['Copy row'].trigger()
+    assert clipboard.text() == 'a1\t' + 'x' * 1000
+
+    select_rows(view, [3, 1, 2], 0)
+    menu, actions, shortcut = entries(window.fill_data_menu)
+    assert shortcut == ['Copy 3 rows']
+    actions['Copy key'].trigger()
+    assert clipboard.text() == 'a2\na3\np:000'
+    rows = ('a2\t"one\ttwo\n""3"""\na3\t0x00ff\n'
+            'p:000\t{"name": "Ana 0"}')
+    actions['Copy 3 rows'].trigger()
+    assert clipboard.text() == rows
+    clipboard.clear()
+    QTest.keySequence(view, QKeySequence(QKeySequence.StandardKey.Copy))
+    assert clipboard.text() == rows
+    actions['Copy 3 rows as JSON'].trigger()
+    settle(app, window)
+    assert json.loads(clipboard.text()) == [
+        {'key': 'a2', 'value': 'one\ttwo\n"3"'},
+        {'key': 'a3', 'value': '0x00ff'},
+        {'key': 'p:000', 'value': {'name': 'Ana 0'}}]
+    assert menu is not None and not window.messages
+
+
+def test_copy_results(window):
+    """The menu of a result copies the column clicked and the rows."""
+    app = QApplication.instance()
+    clipboard, view = app.clipboard(), window.query_view
+    assert not entries(window.fill_result_menu)[1]
+    window.submit('Save', lambda: window.manager.save_record(
+        'people', b'a', b'{"name": "\\ud800"}'))
+    window.query_edit.setPlainText(
+        'SELECT key, size AS "a & b", value.none, value.name, key '
+        'FROM people LIMIT 2')
+    settle(app, window)
+    window.run_query()
+    settle(app, window)
+    select_rows(view, [1], 1)
+    menu, actions, shortcut = entries(window.fill_result_menu)
+    assert list(actions) == ['Copy "a && b"', 'Copy row', 'Copy row as JSON']
+    assert shortcut == ['Copy "a && b"']
+    actions['Copy "a && b"'].trigger()
+    assert clipboard.text() == '17'
+    actions['Copy row'].trigger()
+    assert clipboard.text() == 'p:000\t17\tnull\tAna 0\tp:000'
+    actions['Copy row as JSON'].trigger()
+    settle(app, window)
+    assert json.loads(clipboard.text()) == {
+        'key': 'p:000', 'a & b': 17, 'value.none': None,
+        'value.name': 'Ana 0', 'key_2': 'p:000'}
+    select_rows(view, [0], 0)
+    menu, actions, _ = entries(window.fill_result_menu)
+    actions['Copy row as JSON'].trigger()
+    settle(app, window)
+    assert json.loads(clipboard.text())['value.name'] == '\ud800'
+    assert menu is not None and not window.messages
+
+
+def test_copy_menu_opens(window):
+    """The right button opens the menu for the row under it."""
+    app = QApplication.instance()
+    view = window.data_view
+    position = view.visualRect(window.data_model.index(2, 1)).center()
+    QTest.mouseClick(view.viewport(), Qt.MouseButton.RightButton,
+                     pos=position)
+    view.customContextMenuRequested.emit(position)
+    menu = app.activePopupWidget()
+    assert isinstance(menu, QMenu) and view.chosen_rows() == [2]
+    assert menu.actions()[1].text().startswith('Copy value\t')
+    window.check_changes()
+    assert not window.pending  # Nothing changes under an open menu.
+    app.clipboard().setText('kept')
+    view.clearSelection()
+    for action in menu.actions():
+        action.trigger()
+    assert app.clipboard().text() == 'kept' and not window.pending
+    menu.close()

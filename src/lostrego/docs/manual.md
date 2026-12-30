@@ -232,6 +232,21 @@ with Ctrl or Shift.
 
 Keys cannot be empty nor longer than 511 bytes.
 
+### Copying
+
+The context menu of the records, with the right button, copies the whole text,
+even what does not fit in the cell:
+
+- *Copy key* and *Copy value*, one per line if several records are selected;
+- *Copy row*, or *Copy n rows*, with a tab between key and value, ready to
+  paste in a spreadsheet;
+- *Copy row as JSON*, which keeps the type of the values. Several rows make a
+  list. Bytes are written as `0x00ff`.
+
+They are copied as shown with the chosen formats. Ctrl+C copies the current
+cell or, if several rows are selected, the rows. The results of the queries
+have the same menu, where the first entry copies the column you clicked.
+
 ### Changes made by other applications
 
 **Conflicts.** When you save, Lostrego checks, inside the write transaction,
