@@ -1299,3 +1299,45 @@ def test_copy_menu_opens(window):
         action.trigger()
     assert app.clipboard().text() == 'kept' and not window.pending
     menu.close()
+
+
+def test_layout_is_remembered(window):
+    """The window and its panels keep their size in the next sessions."""
+    app = QApplication.instance()
+
+    def layout(window):
+        app.processEvents()
+        return window.size().toTuple(), {
+            name: splitter.sizes()
+            for name, splitter in window.splitters.items()}
+
+    def start(settings):
+        other = MainWindow(parse_args(['--refresh-seconds', '0']))
+        other.settings = settings
+        other.restore_layout()
+        other.show()
+        return other
+
+    window.tabs.setCurrentIndex(1)
+    window.resize(780, 610)
+    app.processEvents()
+    for name, first in (('tables', 230), ('query', 260), ('lists', 300)):
+        splitter = window.splitters[name]
+        splitter.setSizes([first, sum(splitter.sizes()) - first])
+    expected, settings = layout(window), window.settings
+    assert expected[0] == (780, 610)
+    assert expected[1]['query'][0] == 260
+    window.close()
+    # In the first one the Query tab is never shown.
+    for visit in (False, True, True):
+        other = start(settings)
+        if visit:
+            other.tabs.setCurrentIndex(1)
+            assert layout(other) == expected
+        other.close()
+
+    for name in ('geometry', *window.splitters):
+        settings.setValue(f'window/{name}', 'damaged')
+    other = start(settings)
+    assert all(sum(sizes) for sizes in layout(other)[1].values())
+    other.close()

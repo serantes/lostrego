@@ -763,8 +763,8 @@ buttons only work while their tab is visible.
 
 On Linux, in `~/.config/iserantes/lostrego/Lostrego.conf`: the history, the
 last queries, the saved ones, what you choose in *Settings*, the shortcuts you
-have changed, the last backup folder and, if it has to be opened again, the
-last database.
+have changed, the last backup folder, the size of the window and its panels
+and, if it has to be opened again, the last database.
 Nothing is stored in your databases.
 
 Versions up to 0.2.0 used `~/.config/lostrego/Lostrego.conf`. To keep those

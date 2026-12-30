@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 import lmdb
-from PySide6.QtCore import QSettings, Qt, QTimer
+from PySide6.QtCore import QByteArray, QSettings, Qt, QTimer
 from PySide6.QtGui import QAction, QFontDatabase, QKeySequence, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -267,6 +267,7 @@ class MainWindow(QMainWindow):
 
     def build_ui(self):
         """Create the window contents."""
+        self.splitters = {}  # Those whose position is remembered.
         self.tree = QTreeWidget()
         self.tree.setHeaderLabels(['Table', 'Records'])
         self.tree.setRootIsDecorated(False)
@@ -301,6 +302,7 @@ class MainWindow(QMainWindow):
         splitter.addWidget(self.tabs)
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([280, 900])
+        self.splitters['tables'] = splitter
         self.setCentralWidget(splitter)
 
         self.path_label = QLabel()
@@ -384,6 +386,7 @@ class MainWindow(QMainWindow):
         upper.addWidget(lists)
         upper.setStretchFactor(0, 1)
         upper.setSizes([620, 280])
+        self.splitters['lists'] = upper
         splitter.addWidget(upper)
 
         lower = QWidget()
@@ -416,6 +419,7 @@ class MainWindow(QMainWindow):
         lower_layout.addWidget(self.query_view)
         splitter.addWidget(lower)
         splitter.setSizes([180, 420])
+        self.splitters['query'] = splitter
         layout.addWidget(splitter)
         return tab
 
@@ -1880,10 +1884,29 @@ class MainWindow(QMainWindow):
                 'Continue?'):
             self.submit('Compact', self.manager.compact_in_place, done)
 
+    # -- Window layout -----------------------------------------------------
+
+    def save_layout(self):
+        """Remember the size of the window and of its panels."""
+        self.settings.setValue('window/geometry', self.saveGeometry())
+        for name, splitter in self.splitters.items():
+            self.settings.setValue(f'window/{name}', splitter.saveState())
+
+    def restore_layout(self):
+        """Give the window and its panels the size they had on exit."""
+        restore = {'geometry': self.restoreGeometry} | {
+            name: splitter.restoreState
+            for name, splitter in self.splitters.items()}
+        for name, function in restore.items():
+            state = self.settings.value(f'window/{name}')
+            if isinstance(state, QByteArray):
+                function(state)  # It ignores what it does not understand.
+
     # -- Shutdown ----------------------------------------------------------
 
     def closeEvent(self, event):  # noqa: N802
         """Close the database before quitting."""
+        self.save_layout()
         if self.clears_queries():
             self.settings.setValue('queries', [])
         self.cancel.set()
