@@ -9,7 +9,13 @@ import pytest
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtGui import QKeySequence, QTextCursor
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QMessageBox
+from PySide6.QtWidgets import (
+    QApplication,
+    QLabel,
+    QLineEdit,
+    QMenu,
+    QMessageBox,
+)
 
 from lostrego import __version__, core, main_window
 from lostrego import query as query_language
@@ -17,6 +23,7 @@ from lostrego.app import parse_args
 from lostrego.constants import ICON_PATH, MIB
 from lostrego.dialogs import (
     RecordDialog,
+    RestoreDialog,
     RowDialog,
     SavedQueryDialog,
     SettingsDialog,
@@ -43,7 +50,7 @@ def window_fixture(tmp_path, monkeypatch):
                         lambda *args: messages.append(args[2]))
     monkeypatch.setattr(MainWindow, 'confirm', lambda *_: True)
     window = MainWindow(parse_args(
-        ['--page-size', '10', '--refresh-seconds', '1']))
+        ['--page-size', '10', '--refresh-seconds', '1', '--no-readonly']))
     window.settings = QSettings(str(tmp_path / 'conf.ini'),
                                     QSettings.Format.IniFormat)
     window.apply_shortcuts()
@@ -446,6 +453,99 @@ def test_query_history(window, monkeypatch):
     stored = QSettings(window.settings.fileName(),
                        QSettings.Format.IniFormat)
     assert stored.value('queries') in (first, [first])
+
+
+@pytest.mark.parametrize('clear', [None, False, True])
+def test_clear_queries_on_exit(window, monkeypatch, clear):
+    """The last queries are only cleared on exit if so configured."""
+    def accept(dialog):
+        assert not dialog.clear_queries.isChecked()  # The default.
+        dialog.clear_queries.setChecked(clear)
+        return True
+
+    if clear is not None:
+        monkeypatch.setattr(SettingsDialog, 'exec', accept)
+        window.edit_settings()
+    window.remember_query('SELECT * FROM people')
+    window.store_saved({'all': 'SELECT * FROM people'})
+    window.close()
+    monkeypatch.setattr(window, 'close', lambda: True)  # Already closed.
+    window.settings.sync()
+    stored = QSettings(window.settings.fileName(),
+                       QSettings.Format.IniFormat)
+    assert bool(stored.value('queries')) == (not clear)
+    assert 'all' in stored.value('saved_queries')
+
+
+def test_readonly_setting(window, monkeypatch):
+    """Read-only is the default, and the setting moves the toolbar box."""
+    assert window.opens_readonly()
+    assert parse_args([]).readonly is None  # The setting decides.
+    assert parse_args(['--readonly']).readonly is True
+
+    def choose(readonly):
+        def accept(dialog):
+            dialog.readonly.setChecked(readonly)
+            return True
+        monkeypatch.setattr(SettingsDialog, 'exec', accept)
+        window.edit_settings()
+
+    choose(True)  # Unchanged: what was chosen in the toolbar stays.
+    assert not window.open_readonly.isChecked()
+    choose(False)
+    assert not window.opens_readonly()
+    choose(True)
+    assert window.opens_readonly() and window.open_readonly.isChecked()
+    assert not window.readonly  # The open database is not affected.
+
+
+def test_readonly_disables_changes(window, tmp_path, monkeypatch):
+    """Nothing that modifies the database is available in read-only mode."""
+    app = QApplication.instance()
+
+    def state():
+        settle(app, window)
+        window.data_view.selectRow(0)
+        window.update_state()
+        menu = QMenu()
+        window.fill_table_menu(menu)
+        buttons = {
+            'new table': window.table_button, 'add': window.add_button,
+            'edit': window.edit_button, 'delete': window.delete_button,
+            **window.maintenance_buttons}
+        return ({name for name, button in buttons.items()
+                 if button.isEnabled()},
+                {action.text() for action in menu.actions()
+                 if action.isEnabled() and not action.isSeparator()})
+
+    reading = {'check', 'readers', 'dump'}
+    changes = {'new table', 'add', 'edit', 'delete', 'sync', 'resize',
+               'compact'}
+    entries = {'Query', 'Dump to text…'}
+    assert state() == (reading | changes, entries | {
+        'Rename…', 'Duplicate…', 'Empty…', 'Drop…'})
+    window.open_readonly.setChecked(True)
+    window.open_database(str(tmp_path / 'db'))
+    assert state() == (reading, entries)
+    assert window.readonly and window.menu_button.isEnabled()
+
+    def unexpected(*_args, **_kwargs):
+        raise AssertionError('Nothing should be asked')
+
+    monkeypatch.setattr(RecordDialog, 'exec', unexpected)
+    monkeypatch.setattr(MainWindow, 'confirm', unexpected)
+    window.data_view.doubleClicked.emit(window.data_model.index(0, 0))
+    window.query_edit.setPlainText('DELETE FROM people')
+    window.run_query()
+    settle(app, window)
+    assert 'read-only' in window.query_label.text()
+    here = []
+    monkeypatch.setattr(RestoreDialog, 'exec',
+                        lambda dialog: here.append(dialog.here.isEnabled()))
+    window.restore()
+    assert here == [False]
+    assert window.tables['people'].entries == 25
+    assert not window.messages
 
 
 def test_row_dialog_fields():

@@ -74,7 +74,7 @@ class FormDialog(QDialog):
 class SettingsDialog(FormDialog):
     """Application settings."""
 
-    def __init__(self, history_size, parent=None):
+    def __init__(self, history_size, clear_queries, readonly, parent=None):
         super().__init__('Settings', parent)
         self.history_size = QSpinBox()
         self.history_size.setRange(0, 100)
@@ -83,6 +83,15 @@ class SettingsDialog(FormDialog):
         self.history_size.setToolTip(
             'Reducing it forgets the oldest databases')
         self.form.addRow('Recent databases to remember', self.history_size)
+        self.clear_queries = QCheckBox('Clear the last queries on exit')
+        self.clear_queries.setChecked(clear_queries)
+        self.clear_queries.setToolTip('The saved queries are kept')
+        self.form.addRow('', self.clear_queries)
+        self.readonly = QCheckBox('Open databases read-only by default')
+        self.readonly.setChecked(readonly)
+        self.readonly.setToolTip(
+            'It can be changed for each database in the toolbar')
+        self.form.addRow('', self.readonly)
 
 
 class ShortcutsDialog(FormDialog):

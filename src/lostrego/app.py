@@ -11,7 +11,6 @@ from .constants import APP_ID, APP_NAME, ICON_PATH
 from .main_window import MainWindow
 
 DEFAULT_DB_PATH = None
-DEFAULT_READONLY = False
 DEFAULT_PAGE_SIZE = core.DEFAULT_PAGE_SIZE
 DEFAULT_MAX_DBS = core.DEFAULT_MAX_DBS
 DEFAULT_REFRESH_SECONDS = 2
@@ -33,9 +32,10 @@ def parse_args(arguments=None):
                         version=f'{APP_NAME} {__version__}')
     parser.add_argument('--db-path', default=DEFAULT_DB_PATH,
                         help='database to open at startup')
-    parser.add_argument('--readonly', action='store_true',
-                        default=DEFAULT_READONLY,
-                        help='open read-only')
+    parser.add_argument('--readonly',
+                        action=argparse.BooleanOptionalAction,
+                        help='open read-only, or not; if omitted, as chosen '
+                             'in the settings')
     parser.add_argument('--page-size', type=positive,
                         default=DEFAULT_PAGE_SIZE,
                         help='records per page (%(default)s)')

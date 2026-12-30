@@ -20,14 +20,14 @@ is what makes many of the program's messages and limits understandable.
 4. Before changing anything important, use *Backup…*. It can be done while
    other applications are working.
 
-To look without any risk of changing something, tick *Open read-only* before
-opening.
+Databases are opened read-only, so there is no risk of changing something. To
+modify one, untick *Open read-only* in the toolbar before opening it.
 
 ## Command line
 
 ```
-lostrego [--db-path PATH] [--readonly] [--page-size N] [--max-dbs N]
-         [--refresh-seconds N] [--version] [--help]
+lostrego [--db-path PATH] [--readonly | --no-readonly] [--page-size N]
+         [--max-dbs N] [--refresh-seconds N] [--version] [--help]
 ```
 
 All of them are optional:
@@ -35,7 +35,7 @@ All of them are optional:
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--db-path` | none | Database to open at startup: a folder or a file |
-| `--readonly` | off | Start with *Open read-only* ticked |
+| `--readonly`, `--no-readonly` | as in [Settings](#settings) | Start with *Open read-only* ticked, or unticked |
 | `--page-size` | 500 | Records shown per page in the *Data* tab |
 | `--max-dbs` | 512 | Maximum number of tables that can be opened |
 | `--refresh-seconds` | 2 | Interval between checks for changes made by other applications; 0 disables them |
@@ -72,8 +72,13 @@ remembered is set in [Settings](#settings).
 ### Read-only
 
 *Open read-only* applies to the next database you open, not to the current
-one. In this mode LMDB itself rejects writes, and the buttons that modify data
-are disabled. The status bar shows *(read-only)*.
+one: to modify a database that is already open, untick it and open the database
+again. It is ticked when the program starts, unless you change it in
+[Settings](#settings). Databases you create are opened for writing.
+
+In this mode LMDB itself rejects writes, the buttons and menu entries that
+modify data are disabled and `DELETE` queries do not run. The status bar shows
+*(read-only)*.
 
 A read-only database still needs its lock file, because readers register in
 it. You therefore need write permission on the lock file, unless the whole
@@ -110,7 +115,8 @@ another application holding the write lock: LMDB allows a single writer.
 ## Tables
 
 *New table…* creates a table. The *Actions* button, or right-clicking a table,
-offers the rest. They are not available in read-only mode.
+offers the rest. In read-only mode only *Query* and *Dump to text…* are
+available.
 
 | Action | What it does |
 | --- | --- |
@@ -278,7 +284,7 @@ until you ask for it. Ctrl+Z in the editor brings back what was there. The
 first button beside the list, or the Del key, removes the selected ones; several
 can be selected with Ctrl or Shift. The second one removes them all, after
 asking. The list is the same for every database and is kept when
-you quit.
+you quit, unless you choose to clear it in [Settings](#settings).
 
 ### Saved queries
 
@@ -289,6 +295,9 @@ the list by themselves.
 - *Save…*, under the editor, or **Ctrl+S** saves the query in the editor. If
   it came from a saved query, that name is proposed; using an existing name
   replaces its query, after asking.
+
+The buttons beside the list, from top to bottom:
+
 - *New…* saves another one. The form starts with the query in the editor, which
   does not change.
 - *Edit…*, or F2, changes the name and the text of the selected one.
@@ -667,6 +676,18 @@ is worth it after deleting a large part of the data.
 default, up to 100. With 0 there is no history. Reducing it forgets the oldest
 ones.
 
+### Clearing the last queries
+
+*Clear the last queries on exit*, also in *Settings > Settings…*, empties the
+*Last queries* list every time you quit. It is off by default. The saved
+queries are never cleared.
+
+### Opening read-only
+
+*Open databases read-only by default*, in the same window, decides whether
+*Open read-only* is ticked when the program starts. It is on by default.
+Changing it also changes the box in the toolbar, but not the open database.
+
 ### Keyboard shortcuts
 
 *Settings > Keyboard shortcuts…* sets a main and an alternative shortcut for
@@ -690,7 +711,8 @@ buttons only work while their tab is visible.
 ### Where they are stored
 
 On Linux, in `~/.config/iserantes/lostrego/Lostrego.conf`: the history, the
-last queries, the saved ones, the shortcuts you have changed and the last
+last queries and whether to clear them, the saved ones,
+whether to open read-only, the shortcuts you have changed and the last
 backup folder.
 Nothing is stored in your databases.
 

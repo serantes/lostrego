@@ -9,7 +9,12 @@
   `MIN`, `MAX`, `GROUP_CONCAT`, calculations, `CASE`, `CAST` and functions for
   texts, numbers and dates, `SPLIT` among them. Conditions can compare two fields.
 - Queries can be saved with a name, edited, renamed and deleted (Ctrl+S).
-- *Last queries* has a button to remove them all.
+- *Last queries* has a button to remove them all, and a setting, off by
+  default, to clear them on exit.
+- Databases are opened read-only by default. It can be changed in *Settings >
+  Settings*, in the toolbar or with `--no-readonly`.
+- In read-only mode the *Actions* of a table allow querying and dumping it, and
+  `DELETE` is rejected before asking for confirmation.
 - The query editor suggests tables, keywords and the fields inside the JSON
   values, following the path (Ctrl+Space).
 - The settings are stored in `~/.config/iserantes/lostrego/`. To keep the

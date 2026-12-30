@@ -17,7 +17,7 @@ python3 -m venv .venv
 .venv/bin/lostrego --db-path /path/to/database
 ```
 
-Options: `--db-path`, `--readonly`, `--page-size`, `--max-dbs`,
+Options: `--db-path`, `--readonly`, `--no-readonly`, `--page-size`, `--max-dbs`,
 `--refresh-seconds`, `--version`.
 
 The [manual](src/lostrego/docs/manual.md) describes everything the program

@@ -218,7 +218,9 @@ class MainWindow(QMainWindow):
         help_menu.addAction(f'About {APP_NAME}', self.show_about)
         bar.addSeparator()
         self.open_readonly = QCheckBox('Open read-only')
-        self.open_readonly.setChecked(self.options.readonly)
+        self.open_readonly.setChecked(
+            self.opens_readonly() if self.options.readonly is None
+            else self.options.readonly)
         bar.addWidget(self.open_readonly)
 
     def build_ui(self):
@@ -415,23 +417,25 @@ class MainWindow(QMainWindow):
     def build_saved_queries(self):
         """List of the queries saved with a name."""
         panel = QWidget()
-        layout = QVBoxLayout(panel)
+        layout = QHBoxLayout(panel)
         self.saved_list = QListWidget()
         self.saved_list.setAlternatingRowColors(True)
         self.saved_list.itemClicked.connect(self.use_saved)
         self.saved_list.itemActivated.connect(self.use_saved)
-        row = QHBoxLayout()
-        self.new_saved_button = make_button(
-            'New…', self.new_saved,
-            'Saves another query, starting from the one in the editor')
-        self.edit_saved_button = make_button(
-            'Edit…', self.edit_saved,
-            'Changes the name and the text of the query (F2)')
-        self.delete_saved_button = make_button(
-            'Delete', self.delete_saved, 'Deletes the saved query (Del)')
+        icons = QStyle.StandardPixmap
+        self.new_saved_button = make_icon_button(
+            'document-new', icons.SP_FileIcon, 'New…', self.new_saved)
+        self.edit_saved_button = make_icon_button(
+            'document-edit', icons.SP_FileDialogDetailedView, 'Edit… (F2)',
+            self.edit_saved)
+        self.delete_saved_button = make_icon_button(
+            'edit-delete', icons.SP_TrashIcon, 'Delete (Del)',
+            self.delete_saved)
+        column = QVBoxLayout()
         for button in (self.new_saved_button, self.edit_saved_button,
                        self.delete_saved_button):
-            row.addWidget(button)
+            column.addWidget(button)
+        column.addStretch()
         self.add_list_action(self.saved_list, 'Edit…', self.edit_saved,
                              Qt.Key.Key_F2)
         self.add_list_action(self.saved_list, 'Delete', self.delete_saved,
@@ -439,7 +443,7 @@ class MainWindow(QMainWindow):
         self.saved_list.currentItemChanged.connect(
             lambda *_: self.update_saved_buttons())
         layout.addWidget(self.saved_list)
-        layout.addLayout(row)
+        layout.addLayout(column)
         self.fill_saved()
         return panel
 
@@ -666,7 +670,7 @@ class MainWindow(QMainWindow):
             self.actions_map[name].setEnabled(not busy)
         self.recent_menu.setEnabled(not busy)
         self.table_button.setEnabled(writable)
-        self.menu_button.setEnabled(writable)
+        self.menu_button.setEnabled(ready)
         self.add_button.setEnabled(writable and self.page is not None)
         self.edit_button.setEnabled(writable and selected == 1)
         self.delete_button.setEnabled(writable and selected > 0)
@@ -721,16 +725,32 @@ class MainWindow(QMainWindow):
         return self.settings.value('history_size', DEFAULT_HISTORY_SIZE,
                                    type=int)
 
+    def clears_queries(self):
+        """Whether the last queries are forgotten on exit."""
+        return self.settings.value('clear_queries', False, type=bool)
+
+    def opens_readonly(self):
+        """Whether databases are opened read-only by default."""
+        return self.settings.value('open_readonly', True, type=bool)
+
     def save_recent(self, paths):
         """Store the recent databases, up to the configured number."""
         self.settings.setValue('recent', paths[:self.history_size()])
 
     def edit_settings(self):
         """Change the application settings."""
-        dialog = SettingsDialog(self.history_size(), self)
+        dialog = SettingsDialog(self.history_size(),
+                                self.clears_queries(),
+                                self.opens_readonly(), self)
         if dialog.exec():
             self.settings.setValue('history_size',
                                    dialog.history_size.value())
+            self.settings.setValue('clear_queries',
+                                   dialog.clear_queries.isChecked())
+            readonly = dialog.readonly.isChecked()
+            if readonly != self.opens_readonly():
+                self.settings.setValue('open_readonly', readonly)
+                self.open_readonly.setChecked(readonly)
             self.save_recent(self.recent())
 
     def fill_recent(self):
@@ -886,19 +906,21 @@ class MainWindow(QMainWindow):
             menu.exec(self.tree.viewport().mapToGlobal(position))
 
     def fill_table_menu(self, menu):
-        """Actions on the selected table."""
+        """Actions on the selected table; read-only, those that only read."""
         menu.clear()
         menu.addAction('Query', self.query_table)
         menu.addAction('Dump to text…',
                        lambda: self.dump_database([self.table]))
         menu.addSeparator()
         rename = menu.addAction('Rename…', self.rename_table)
-        menu.addAction('Duplicate…', self.copy_table)
+        copy = menu.addAction('Duplicate…', self.copy_table)
         menu.addSeparator()
-        menu.addAction('Empty…', self.clear_table)
+        clear = menu.addAction('Empty…', self.clear_table)
         drop = menu.addAction('Drop…', self.drop_table)
-        rename.setEnabled(self.table is not None)
-        drop.setEnabled(self.table is not None)
+        for action in (copy, clear):
+            action.setEnabled(not self.readonly)
+        for action in (rename, drop):
+            action.setEnabled(not self.readonly and self.table is not None)
 
     def table_label(self):
         """Visible name of the selected table."""
@@ -1373,6 +1395,9 @@ class MainWindow(QMainWindow):
             self.query_label.setText(str(exc))
             return
         self.remember_query(self.query_edit.toPlainText())
+        if query.action == 'delete' and self.readonly:
+            self.query_label.setText('The database is open read-only')
+            return
         codecs = self.codecs.get(query.table, ('auto', 'auto'))
         self.cancel.clear()
         self.query_label.setText('Running…')
@@ -1642,6 +1667,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):  # noqa: N802
         """Close the database before quitting."""
+        if self.clears_queries():
+            self.settings.setValue('queries', [])
         self.cancel.set()
         self.page_cancel.set()
         self.monitor.stop()
