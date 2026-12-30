@@ -71,6 +71,7 @@ the application with a given database, and for the open test file.
 | Path | Contents |
 | --- | --- |
 | `src/lostrego/core.py` | Qt-free core: tables, records, backups and maintenance |
+| `src/lostrego/processes.py` | Processes that use the database |
 | `src/lostrego/query.py`, `expressions.py` | Query language |
 | `src/lostrego/changes.py` | `UPDATE` and `INSERT` queries |
 | `src/lostrego/formats.py` | Formats: numbers, dates, UUID, MessagePack, compression |

@@ -53,6 +53,7 @@ from . import (
     core,
     explaining,
     importing,
+    processes,
 )
 from . import query as query_language
 from .constants import APP_NAME, MIB, ORGANIZATION, SETTINGS_NAME
@@ -61,6 +62,7 @@ from .dialogs import (
     CreateDialog,
     GoToDialog,
     ImportDialog,
+    ReadersDialog,
     RecordDialog,
     RestoreDialog,
     RowDialog,
@@ -569,7 +571,8 @@ class MainWindow(QMainWindow):
                 'Reads every record and verifies the counts'),
             'readers': make_button(
                 'Readers', self.show_readers,
-                'Lists the readers and releases those of dead processes'),
+                'Shows who has the database open and what they are reading, '
+                'and releases the readers of dead processes'),
             'sync': make_button('Sync', self.sync_database,
                                 'Forces a flush to disk'),
             'resize': make_button('Resize…', self.resize_database),
@@ -2116,12 +2119,17 @@ class MainWindow(QMainWindow):
                     cancel=cancel)
 
     def show_readers(self):
-        """List the readers and release the dead ones."""
-        def done(result):
-            self.write_log(f'Dead readers released: {result[0]}')
-            self.log.appendPlainText(result[1].strip())
-        self.submit('Readers', lambda: (self.manager.clean_readers(),
-                                        self.manager.readers()), done)
+        """Show who uses the database and release the dead readers."""
+        def work():
+            return processes.find_usage(self.manager)
+
+        def done(usage):
+            self.write_log(f'Dead readers released: {usage.released}')
+            self.log.appendPlainText(usage.listing.strip())
+            ReadersDialog(usage, lambda show: self.submit(
+                'Readers', work, show, quiet=True), self).exec()
+
+        self.submit('Readers', work, done)
 
     def sync_database(self):
         """Force a flush to disk."""

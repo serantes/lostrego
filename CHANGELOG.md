@@ -30,6 +30,9 @@
   keys, and `COUNT(*)` without `WHERE` reads no records.
 - `ORDER BY key` with `LIMIT` only reads the records it needs, and queries do
   not copy the large values they do not use.
+- *Readers* shows the program, the user, the access and the command of every
+  process that has the database open, how long it has been reading and which
+  one keeps the oldest version.
 - `EXPLAIN`, before any query, tells which keys it would read and whether it
   would have to sort, without running it.
 - The queries are shown with colors for keywords, functions, fields, texts,

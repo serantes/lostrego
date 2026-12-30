@@ -1,8 +1,9 @@
 """Dialogs to create databases, tables and records, and to restore."""
 
 import re
+import time
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFontDatabase, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -716,6 +717,121 @@ class CompareDialog(QDialog):
     def show_change(self, row):
         """Show a difference whole."""
         RowDialog(self.model.columns, self.model.rows[row], self).exec()
+
+
+def format_seconds(seconds):
+    """Text of a duration."""
+    minutes, seconds = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f'{hours} h {minutes} min'
+    return f'{minutes} min {seconds} s' if minutes else f'{seconds} s'
+
+
+class ReadersDialog(QDialog):
+    """Processes that use the database, updated while it is open."""
+
+    COLUMNS = ['Process', 'Program', 'User', 'Started', 'Access', 'Slots',
+               'Reading', 'For at least', 'Behind', 'Command']
+    INTERVAL = 2000  # Milliseconds.
+
+    def __init__(self, usage, ask, parent=None):
+        """Create the dialog.
+
+        Args:
+            usage: First ``Usage`` to show.
+            ask: Function that receives another one, to call it later with a
+                new ``Usage``.
+            parent: Parent widget.
+        """
+        super().__init__(parent)
+        self.setWindowTitle('Readers')
+        self.resize(900, 420)
+        self.ask, self.waiting = ask, False
+        self.seen = {}  # When each read in progress was first seen.
+        self.model = GridModel(self)
+        self.view = make_grid(self.model)
+        self.view.setToolTip('Double click to see the whole row')
+        self.view.doubleClicked.connect(lambda index: RowDialog(
+            self.COLUMNS, self.model.rows[index.row()], self).exec())
+        self.note = RowDialog.label('')
+        self.note.setWordWrap(True)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel('Processes that have the database open:'))
+        layout.addWidget(self.view)
+        layout.addWidget(self.note)
+        layout.addWidget(buttons)
+        self.show_usage(usage)
+        for column, width in enumerate((70, 120, 90, 130, 110, 50, 65, 100,
+                                        65)):
+            self.view.setColumnWidth(column, width)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.refresh)
+        self.timer.start(self.INTERVAL)
+        self.finished.connect(self.timer.stop)
+
+    def refresh(self):
+        """Ask again, unless the previous answer has not come yet."""
+        if not self.waiting:
+            self.waiting = True
+            self.ask(self.show_usage)
+
+    def show_usage(self, usage):
+        """Show who uses the database now."""
+        self.waiting = False
+        now = time.monotonic()
+        # A read is the same one if nothing in it has changed.
+        self.seen = {
+            (process.pid, *read): self.seen.get((process.pid, *read), now)
+            for process in usage.processes for read in process.reading}
+        rows = []
+        for process in usage.processes:
+            since = [self.seen[process.pid, *read]
+                     for read in process.reading]
+            rows.append([
+                str(process.pid),
+                process.name + (' (this one)' if process.own else ''),
+                process.user,
+                '' if process.started is None else time.strftime(
+                    '%Y-%m-%d %H:%M', time.localtime(process.started)),
+                process.access + (', old file' if process.old_file else ''),
+                str(process.slots), str(len(since) or ''),
+                format_seconds(now - min(since)) if since else '',
+                f'{usage.behind(process):n}' if since else '',
+                process.command])
+        if rows != self.model.rows:
+            chosen = {self.model.rows[row][0]
+                      for row in self.view.chosen_rows()}
+            self.model.load(self.COLUMNS, rows)
+            selection = self.view.selectionModel()
+            flag = selection.SelectionFlag
+            for number, row in enumerate(rows):
+                if row[0] in chosen:
+                    selection.select(self.model.index(number, 0),
+                                     flag.Select | flag.Rows)
+        self.note.setText(self.explain(usage))
+
+    @staticmethod
+    def explain(usage):
+        """Tell what matters of the list."""
+        notes, holder = [], usage.holder()
+        if holder:
+            notes.append(
+                f'{holder.name or "Process"} ({holder.pid}) reads the oldest '
+                f'version, from {usage.behind(holder):n} transactions ago. '
+                'Until it finishes, the space freed since then cannot be '
+                'reused and the file may grow.')
+        else:
+            notes.append('Nobody is reading an old version.')
+        old = [str(process.pid) for process in usage.processes
+               if process.old_file]
+        if old:
+            notes.append(
+                f'Still using a data file that was replaced: {", ".join(old)}.'
+                ' What they write is lost; they have to open it again.')
+        return '\n'.join(notes)
 
 
 class RestoreDialog(SourceDialog):

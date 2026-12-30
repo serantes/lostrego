@@ -867,9 +867,32 @@ value, because LMDB 0.9 does not store checksums.
 
 ### Readers
 
-It lists the readers, with their process, thread and transaction, and releases
-the slots of processes that died without closing. See
-[Readers and the growing file](#readers-and-the-growing-file).
+It shows the processes that have the database open, and releases the slots of
+those that died without closing. The list is updated every two seconds.
+
+| Column | Meaning |
+| --- | --- |
+| Process, Program, User, Started, Command | Which process it is |
+| Access | Whether it opened the data file to read or also to write |
+| Slots | Places it takes in the table of readers, even if it is not reading |
+| Reading | Read transactions in progress |
+| For at least | Time since this window first saw the oldest of them |
+| Behind | Transactions committed since the version it is reading |
+
+Under the list it says which one reads the oldest version, the one that makes
+the file grow; see
+[Readers and the growing file](#readers-and-the-growing-file). LMDB does not
+keep when a read started, so leave the window open to tell a long one from
+many short ones.
+
+It also warns of processes with *old file*: the data file was replaced while
+they had it open, and what they write is lost.
+
+The processes of other users only appear if they have a slot, and without their
+access, unless Lostrego is run as an administrator. Those in a container may
+have an unknown number or be mistaken for another. Except on Linux, only the
+process, the slots and what they read are known. The threads are in the
+operation log.
 
 ### Sync
 
@@ -888,7 +911,7 @@ double the size and repeat it.
 
 It rewrites the database without its free pages, which returns the space to
 the system. It needs exclusive use: if another application has it open,
-nothing is touched. The original is kept next to it with the extension `.old`;
+nothing is touched; [*Readers*](#readers) shows which one it is. The original is kept next to it with the extension `.old`;
 delete it when you no longer need it.
 
 It is only available on Linux and macOS. If you cannot close the other
@@ -1274,8 +1297,7 @@ the reader ends, the space becomes reusable, but the file keeps its size.
 There are two typical causes:
 
 - **An application that keeps a read transaction open**, by mistake or because
-  it takes long. *Maintenance > Readers* shows which process it is: the one
-  with the lowest transaction number.
+  it takes long. *Maintenance > Readers* tells which process it is.
 - **A process that died while reading.** Its slot is left occupied. The
   *Readers* button also releases those.
 

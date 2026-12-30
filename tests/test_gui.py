@@ -19,7 +19,14 @@ from PySide6.QtWidgets import (
     QMessageBox,
 )
 
-from lostrego import __version__, core, importing, main_window
+from lostrego import (
+    __version__,
+    core,
+    dialogs,
+    importing,
+    main_window,
+    processes,
+)
 from lostrego import query as query_language
 from lostrego.app import parse_args
 from lostrego.constants import ICON_PATH, MIB
@@ -27,6 +34,7 @@ from lostrego.dialogs import (
     CompareDialog,
     GoToDialog,
     ImportDialog,
+    ReadersDialog,
     RecordDialog,
     RestoreDialog,
     RowDialog,
@@ -57,6 +65,7 @@ def window_fixture(tmp_path, monkeypatch):
     monkeypatch.setattr(QMessageBox, 'warning',
                         lambda *args: messages.append(args[2]))
     monkeypatch.setattr(MainWindow, 'confirm', lambda *_: True)
+    monkeypatch.setattr(ReadersDialog, 'exec', lambda _: None)
     window = MainWindow(parse_args(
         ['--page-size', '10', '--refresh-seconds', '1', '--no-readonly']))
     window.settings = QSettings(str(tmp_path / 'conf.ini'),
@@ -1735,3 +1744,47 @@ def test_explain(window, monkeypatch):
     assert 'not been run' in window.query_label.text()
     assert window.export_button.isEnabled() and not window.messages
     assert len(window.manager.page('people').records) == 25
+
+
+def test_readers(window, monkeypatch):
+    """The window with the processes opens and is kept up to date."""
+    app = QApplication.instance()
+    shown = []
+    monkeypatch.setattr(ReadersDialog, 'exec',
+                        lambda dialog: shown.append(dialog))
+    window.show_readers()
+    settle(app, window)
+    dialog, = shown
+    own = str(processes.os.getpid())
+    assert [row[0] for row in dialog.model.rows] == [own]
+    assert dialog.model.rows[0][1].endswith('(this one)')
+    assert dialog.note.text() == 'Nobody is reading an old version.'
+    assert 'txnid' in window.log.toPlainText() or 'no active' in (
+        window.log.toPlainText())
+    asked = []
+    dialog.ask = asked.append
+    dialog.refresh()
+    dialog.refresh()  # The first one has not been answered.
+    assert len(asked) == 1
+    dialog.view.selectRow(0)
+
+    now = 1000.0
+    monkeypatch.setattr(dialogs.time, 'monotonic', lambda: now)
+    late = processes.Process(7, 'slow', started=0.0, slots=2, reading=[
+        ('a', 90), ('b', 100)])
+    usage = processes.Usage([late, processes.Process(int(own))], 100)
+    asked[0](usage)
+    assert dialog.model.rows[0][5:9] == ['2', '2', '0 s', '10']
+    assert dialog.view.chosen_rows() == [1]  # The same process as before.
+    assert dialog.note.text().startswith('slow (7) reads the oldest version, '
+                                         'from 10 transactions ago')
+    now += 75
+    late.old_file = True
+    dialog.show_usage(usage)
+    assert dialog.model.rows[0][7] == '1 min 15 s'
+    assert 'was replaced: 7.' in dialog.note.text()
+    late.reading = [('a', 95)]  # Another read.
+    now += 5
+    dialog.show_usage(usage)
+    assert dialog.model.rows[0][6:9] == ['1', '0 s', '5']
+    assert dialogs.format_seconds(7265) == '2 h 1 min'
