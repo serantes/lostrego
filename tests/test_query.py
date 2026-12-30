@@ -420,3 +420,131 @@ def test_count_special_tables(keys_db):
     assert run(keys_db, 'SELECT COUNT(*) FROM "my table"').rows == [[0]]
     with pytest.raises(core.ManagerError, match='no longer exists'):
         run(keys_db, 'SELECT COUNT(*) FROM missing')
+
+
+@pytest.fixture(name='order_db', scope='module')
+def order_db_fixture(tmp_path_factory):
+    """Tables whose keys are sorted in several ways."""
+    manager = core.LmdbManager()
+    manager.create(tmp_path_factory.mktemp('order') / 'db',
+                   map_size=2 ** 24)
+    texts = [b'%s%d' % (prefix, index) for index in range(40)
+             for prefix in (b'a', b'b', 'ñ'.encode(), b'z')]
+    mixed = [*texts, b'[1]', b'[10]', b'[9]', b'{"a": 1}', b'[no', b'a\x00',
+             b'\xff\x01', b'b\xff', b'\xff\xff', b'\x01']
+    numbers = [index * 37 for index in range(60)]
+    tables = {
+        'texts': (texts, {}), 'mixed': (mixed, {}), 'none': ([], {}),
+        'several': (texts, {'dupsort': True}),
+        'reverse': (texts, {'reverse_key': True}),
+        'native': ([number.to_bytes(8, sys.byteorder) for number in numbers],
+                   {'integerkey': True}),
+        'big': ([number.to_bytes(4, 'big') for number in numbers], {})}
+    for name, (_, flags) in tables.items():
+        manager.create_table(name, **flags)
+    with manager.write() as txn:
+        for name, (keys, _) in tables.items():
+            table = core.open_table(manager.env, txn, name)
+            for index, key in enumerate(keys):
+                txn.put(key, b'{"n": %d}' % (index % 7), db=table)
+                if name == 'several':
+                    txn.put(key, b'%d' % index, db=table)
+        for key in texts[:20]:
+            txn.put(key, b'main')
+    yield manager
+    manager.close()
+
+
+WHERES = {
+    'text': ['', "WHERE key PREFIX 'b'", "WHERE key > 'a5' AND key <= 'z2'",
+             "WHERE key <= 'b'", "WHERE key < 'a'", "WHERE key PREFIX 'ñ'",
+             "WHERE key PREFIX 'b' AND key <= 'b3'",
+             "WHERE key PREFIX 'b' AND key > 'b30'",
+             "WHERE key PREFIX 'b' AND key < 'z'", "WHERE key >= X'ff'",
+             "WHERE key IN ('b3', 'a1', 'z9', 'none')",
+             "WHERE key IN ('b3', X'ff01')", "WHERE key PREFIX '['",
+             'WHERE value.n = 3', "WHERE key > 'a' AND value.n = 99"],
+    'number': ['', 'WHERE key > 100', 'WHERE key <= 370 AND key > 36',
+               'WHERE key < 371', 'WHERE key IN (0, 37, 74, 5)',
+               'WHERE key > 999999', 'WHERE value.n = 3'],
+}
+
+
+def test_large_values(own_db):
+    """Tables, queries and deletions work with values in their own pages."""
+    with own_db.write() as txn:
+        people = core.open_table(own_db.env, txn, 'people')
+        for index in range(20):
+            document = b'{"n": %d, "text": "%s"}' % (index, b'x' * 9000)
+            txn.put(b'q:%02d' % index, document, db=people)
+        txn.put(b'large', b'y' * 9000)
+    assert own_db.has_large_values(None) and own_db.has_large_values('people')
+    tables = {table.name: table.entries for table in own_db.stats().tables}
+    assert tables == {None: 1, 'group': 0, 'my table': 0, 'people': 25}
+    assert run(own_db, 'SELECT key, size FROM @main').rows == [
+        ['large', 9000]]
+    assert run(own_db, 'SELECT key, value.n FROM people WHERE value.n > 17 '
+                       'ORDER BY key DESC').rows == [['q:19', 19],
+                                                    ['q:18', 18]]
+    assert run(own_db, "SELECT COUNT(*) FROM people WHERE value.text "
+                       "PREFIX 'xx'").rows == [[20]]
+    parsed = query.parse('DELETE FROM people WHERE value.n >= 10')
+    assert query.execute_delete(own_db, parsed, dry_run=True) == 10
+    assert query.execute_delete(own_db, parsed) == 10
+
+
+@pytest.mark.parametrize('codec', [
+    'auto', 'utf-8', 'hex', 'json', 'u32-be', 'u32-le',
+    f'u64-{core.NATIVE_SUFFIX}'])
+@pytest.mark.parametrize('table', [
+    'texts', 'mixed', 'none', 'several', 'reverse', 'native', 'big',
+    '@main'])
+def test_order_by_key_matches_sorting(order_db, monkeypatch, table, codec):
+    """Following the order of the table gives the same as sorting."""
+    kind = 'number' if table in ('native', 'big') else 'text'
+    for where in WHERES[kind]:
+        for order in ('key', 'key DESC', 'key DESC, value', 'key, size DESC',
+                      'key DESC NULLS LAST'):
+            for limit in ('', 'LIMIT 0', 'LIMIT 3', 'LIMIT 5 OFFSET 4',
+                          'LIMIT 170'):
+                parsed = query.parse(f'SELECT key, value FROM {table} '
+                                     f'{where} ORDER BY {order} {limit}')
+                codecs = codec, 'auto'
+                fast = query.execute(order_db, parsed, codecs)
+                with monkeypatch.context() as patch:
+                    patch.setattr(query, 'first_by_key', lambda *_: None)
+                    slow = query.execute(order_db, parsed, codecs)
+                assert fast.rows == slow.rows, (where, order, limit)
+                assert fast.truncated == slow.truncated
+                assert fast.scanned <= slow.scanned
+
+
+@pytest.mark.parametrize('text, scanned', [
+    ('texts ORDER BY key LIMIT 3', 3),
+    ('texts ORDER BY key DESC LIMIT 3', 3),
+    ("texts WHERE key PREFIX 'b' ORDER BY key DESC, size LIMIT 3", 3),
+    ('native ORDER BY key DESC LIMIT 2 OFFSET 1', 3),
+    ('several ORDER BY key LIMIT 3', 3),
+    ('mixed ORDER BY key LIMIT 3', 8),  # Five are not texts.
+    # These have to read everything.
+    ('mixed ORDER BY key DESC LIMIT 3', 170),
+    ('reverse ORDER BY key LIMIT 3', 160),
+    ('texts ORDER BY size, key LIMIT 3', 160),
+])
+def test_order_by_key_stops_early(order_db, text, scanned):
+    """Only the necessary records are read."""
+    assert run(order_db, f'SELECT key FROM {text}').scanned == scanned
+
+
+def test_values_are_copied(own_db):
+    """Results outlive the transaction, whatever their type."""
+    own_db.create_table('raw')
+    # The second one is large enough to have its own pages.
+    for value in (b'\x00\x01', b'\x00' * 20000):
+        own_db.save_record('raw', b'\xff', value, force=True)
+        assert own_db.has_large_values('raw') == (len(value) > 2)
+        result = run(own_db, 'SELECT *, size, LENGTH(value) FROM raw '
+                             f"WHERE value = X'{value.hex()}'")
+        own_db.save_record('raw', b'\xff', b'other', force=True)
+        assert result.rows == [[b'\xff', value, len(value), len(value)]]
+    assert type(result.rows[0][0]) is type(result.rows[0][1]) is bytes

@@ -33,7 +33,8 @@ several lines but not be nested.
 
 Conditions on ``key`` joined with ``AND`` narrow the scan, and so does a choice
 of keys with ``IN`` or ``OR``; anything else requires reading the whole table,
-because LMDB has no other indexes. ``COUNT(*)`` alone reads no records.
+because LMDB has no other indexes. ``COUNT(*)`` alone reads no records, and
+``ORDER BY key`` stops as soon as it has enough of them.
 """
 
 import heapq
@@ -666,8 +667,18 @@ def parse(text):
     return Parser(text).parse()
 
 
+# Key that is surely a text for ``auto`` and ``utf-8``, without decoding it.
+TEXT_KEY_RE = re.compile(
+    rb'[^\x00-\x08\x0b\x0c\x0e-\x1f\x80-\xff\[{]'
+    rb'[^\x00-\x08\x0b\x0c\x0e-\x1f\x80-\xff]*')
+
+
 class Row:
-    """Record that is decoded only when needed."""
+    """Record that is decoded only when needed.
+
+    The value may be a ``memoryview`` over the database, so that it is not
+    even read from disk if the query does not use it.
+    """
 
     __slots__ = ('raw_key', 'raw_value', 'context', 'cache')
 
@@ -687,7 +698,8 @@ class Row:
         if name == 'key':
             return decode(self.raw_key, key_codec, flags['integerkey'])
         if name == 'value':
-            return decode(self.raw_value, value_codec, flags['integerdup'])
+            return decode(bytes(self.raw_value), value_codec,
+                          flags['integerdup'])
         if name == 'size':
             return len(self.raw_value)
         value = self.get('value')
@@ -703,7 +715,9 @@ class Row:
 
     def raw(self, name):
         """Original bytes, to compare with X'...' literals."""
-        return {'key': self.raw_key, 'value': self.raw_value}.get(name)
+        if name == 'key':
+            return self.raw_key
+        return bytes(self.raw_value) if name == 'value' else None
 
 
 def encode_bound(literal, codec, flags):
@@ -806,7 +820,7 @@ def records_at(cursor, keys):
     for wanted in keys:
         found = cursor.set_range(wanted)
         while found and cursor.key() == wanted:
-            yield cursor.item()
+            yield wanted, cursor.value()
             found = cursor.next()
 
 
@@ -818,17 +832,63 @@ def records_between(cursor, limits, flags):
              else order_key(limits.upper, flags))
     found = cursor.set_range(start) if start else cursor.first()
     while found:
-        key, value = cursor.item()
+        key = bytes(cursor.key())
         if upper is not None and order_key(key, flags) > upper:
             break
         if not key.startswith(limits.prefix):
             break
-        yield key, value
+        yield key, cursor.value()
         found = cursor.next()
 
 
-def scan(env, txn, query, codecs, stats, cancel=None):
-    """Yield the rows that satisfy the condition of ``query``."""
+def after_prefix(prefix):
+    """First key after those with a prefix; ``None`` if there cannot be."""
+    prefix = prefix.rstrip(b'\xff')
+    return prefix[:-1] + bytes([prefix[-1] + 1]) if prefix else None
+
+
+def records_backward(cursor, limits, flags):
+    """Yield the records in a range of keys, from last to first."""
+    end, included = after_prefix(limits.prefix), False
+    if limits.upper is not None and (
+            end is None or order_key(limits.upper, flags)
+            < order_key(end, flags)):
+        end, included = limits.upper, True
+    if end is None or not cursor.set_range(end):
+        found = cursor.last()
+    else:
+        found = (included and cursor.key() == end) or cursor.prev()
+    lower = order_key(limits.lower or b'', flags)
+    while found:
+        key = bytes(cursor.key())
+        if order_key(key, flags) < lower or not key.startswith(
+                limits.prefix):
+            break
+        yield key, cursor.value()
+        found = cursor.prev()
+
+
+@dataclass
+class Plan:
+    """How the records of a query are reached."""
+
+    database: object
+    flags: dict
+    codecs: tuple
+    limits: KeyRange
+    points: list | None
+
+    def records(self, cursor, backward=False):
+        """Yield the records in the order of the table, or the opposite."""
+        if self.points:
+            keys = reversed(self.points) if backward else self.points
+            return records_at(cursor, keys)
+        read = records_backward if backward else records_between
+        return read(cursor, self.limits, self.flags)
+
+
+def make_plan(env, txn, query, codecs):
+    """Decide which keys a query has to read."""
     database = open_table(env, txn, query.table)
     flags = table_flags(database, txn)
     key_codec, value_codec = codecs
@@ -839,17 +899,20 @@ def scan(env, txn, query, codecs, stats, cancel=None):
         key_codec = f'u{size * 8}-{NATIVE_SUFFIX}'
     limits = key_range(query.where, key_codec, flags)
     points = query.where and key_points(query.where, key_codec, flags)
-    stats.ranged = bool(points or limits.lower or limits.prefix
+    return Plan(database, flags, (key_codec, value_codec), limits,
+                points and sorted(points,
+                                  key=lambda raw: order_key(raw, flags)))
+
+
+def scan(env, txn, query, codecs, stats, cancel=None, backward=False):
+    """Yield the rows that satisfy the condition of ``query``."""
+    plan = make_plan(env, txn, query, codecs)
+    limits = plan.limits
+    stats.ranged = bool(plan.points or limits.lower or limits.prefix
                         or limits.upper is not None)
-    context = (key_codec, value_codec, flags)
-    with txn.cursor(database) as cursor:
-        if points:
-            # In the order of the table, like any other query.
-            records = records_at(cursor, sorted(
-                points, key=lambda raw: order_key(raw, flags)))
-        else:
-            records = records_between(cursor, limits, flags)
-        for key, value in records:
+    context = (*plan.codecs, plan.flags)
+    with txn.cursor(plan.database) as cursor:
+        for key, value in plan.records(cursor, backward):
             if cancel is not None and cancel.is_set():
                 raise CancelledError('Query cancelled')
             if not (query.table is None and is_subdb(env, txn, key, value)):
@@ -913,35 +976,114 @@ def count_rows(env, txn, query):
         yield row
 
 
+def only_text_keys(txn, plan, cancel):
+    """Tell whether every key a query has to read is shown as a text."""
+    def is_text(key):
+        return (TEXT_KEY_RE.fullmatch(key) is not None
+                or isinstance(decode(key, codec), str))
+
+    codec, limits = plan.codecs[0], plan.limits
+    if plan.points:
+        return all(map(is_text, plan.points))
+    with txn.cursor(plan.database) as cursor:
+        start = max(limits.lower or b'', limits.prefix)
+        if not (cursor.set_range(start) if start else cursor.first()):
+            return True
+        # Without the values, which makes it much faster.
+        for key in map(bytes, cursor.iternext(values=False)):
+            if cancel is not None and cancel.is_set():
+                raise CancelledError('Query cancelled')
+            if (limits.upper is not None and key > limits.upper
+                    or not key.startswith(limits.prefix)):
+                break
+            if not is_text(key):
+                return False
+    return True
+
+
+def first_by_key(env, txn, query, codecs, result, cancel, wanted):
+    """First rows of a query sorted by key, without reading the others.
+
+    Return ``None`` if the order of the table is not that of ``ORDER BY``,
+    which compares decoded keys: numbers, then texts, then bytes, then JSON.
+    Each kind is in the order of the table, except JSON, but they may be
+    mixed.
+    """
+    order = query.order
+    if (not order or order[0].node != Node('field', 'key') or query.grouped
+            or query.distinct):
+        return None
+    plan = make_plan(env, txn, query, codecs)
+    flags, codec, backward = plan.flags, plan.codecs[0], order[0].descending
+    if flags['reverse_key'] or (
+            flags['dupsort'] and (backward or len(order) > 1)):
+        return None  # Repeated keys: the order of their values matters.
+    texts = codec in ('auto', 'utf-8') and not flags['integerkey']
+    if flags['integerkey']:
+        with txn.cursor(plan.database) as cursor:
+            size = len(cursor.key()) if cursor.first() else None
+        if codec not in INT_CODECS or not codec.endswith(NATIVE_SUFFIX) or (
+                size not in (None, INT_CODECS[codec][0])):
+            return None
+    elif not texts and codec != 'hex':
+        return None
+    if texts and backward and not only_text_keys(txn, plan, cancel):
+        return None
+    selected, mixed = [], False
+    with closing(scan(env, txn, query, codecs, result, cancel,
+                      backward)) as rows:
+        while len(selected) < wanted:
+            row = next(rows, None)
+            if row is None:
+                break
+            if texts and not isinstance(row.get('key'), str):
+                mixed = True  # It goes after all the texts.
+            else:
+                selected.append(row)
+    if mixed and len(selected) < wanted:
+        result.scanned = 0
+        return None
+    return selected
+
+
+def select_rows(env, txn, query, codecs, result, cancel, wanted):
+    """First rows of a query, up to ``wanted``."""
+    with closing(scan(env, txn, query, codecs, result, cancel)) as rows:
+        if only_counts(query):
+            result.counted = True
+            rows = count_rows(env, txn, query)
+        elif query.grouped:
+            rows = group_rows(rows, query.group, query.aggregates,
+                              query.having)
+        if query.distinct:
+            rows = distinct_rows(rows, query.columns)
+        if query.order:
+            return heapq.nsmallest(
+                wanted, rows, key=lambda row: order_values(query.order, row))
+        selected = []
+        while len(selected) < wanted:
+            row = next(rows, None)
+            if row is None:
+                break
+            selected.append(row)
+        return selected
+
+
 def execute(manager, query, codecs=('auto', 'auto'), cancel=None,
             default_limit=DEFAULT_QUERY_LIMIT):
     """Run a SELECT over a snapshot of the database."""
     if query.action == 'delete':
         raise QueryError('Use execute_delete to delete')
     result = Result([column.label for column in query.columns], [])
-    with manager.read() as txn, closing(scan(
-            manager.env, txn, query, codecs, result, cancel)) as rows:
-        if only_counts(query):
-            result.counted = True
-            rows = count_rows(manager.env, txn, query)
-        elif query.grouped:
-            rows = group_rows(rows, query.group, query.aggregates,
-                              query.having)
-        if query.distinct:
-            rows = distinct_rows(rows, query.columns)
-        limit = default_limit if query.limit is None else query.limit
-        # One extra row tells whether the default limit truncates.
-        wanted = query.offset + limit + (query.limit is None)
-        if query.order:
-            selected = heapq.nsmallest(
-                wanted, rows, key=lambda row: order_values(query.order, row))
-        else:
-            selected = []
-            while len(selected) < wanted:
-                row = next(rows, None)
-                if row is None:
-                    break
-                selected.append(row)
+    limit = default_limit if query.limit is None else query.limit
+    # One extra row tells whether the default limit truncates.
+    wanted = query.offset + limit + (query.limit is None)
+    large = manager.has_large_values(query.table)
+    with manager.read(large) as txn:
+        arguments = (manager.env, txn, query, codecs, result, cancel, wanted)
+        selected = first_by_key(*arguments)
+        if selected is None:
+            selected = select_rows(*arguments)
         result.truncated = (query.limit is None
                             and len(selected) == wanted)
         for row in selected[query.offset:query.offset + limit]:
@@ -965,7 +1107,8 @@ def execute_delete(manager, query, codecs=('auto', 'auto'), cancel=None,
                 clear_table(manager.env, txn, query.table)
         return count
     if dry_run:
-        with manager.read() as txn:
+        large = manager.has_large_values(query.table)
+        with manager.read(large) as txn:
             return sum(1 for _ in scan(manager.env, txn, query, codecs,
                                        stats, cancel))
     with manager.write() as txn:

@@ -28,6 +28,8 @@
 - Queries and filters on JSON or text values are several times faster.
 - `key IN (...)`, or several `key =` joined with `OR`, go straight to those
   keys, and `COUNT(*)` without `WHERE` reads no records.
+- `ORDER BY key` with `LIMIT` only reads the records it needs, and queries do
+  not copy the large values they do not use.
 - The window stays responsive while a page with large values, or the result of
   a query, is prepared.
 - Fixed: the record form changed non-breaking spaces and the U+2028 and U+2029

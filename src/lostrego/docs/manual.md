@@ -570,7 +570,8 @@ These conditions narrow the scan, alone or joined with `AND`:
 
 The other side has to be a literal, not a calculation.
 
-These do not: anything else joined with `OR`, `NOT`, `!=`, `CONTAINS`, `ILIKE`, `MATCHES`, or conditions on `value` or `size`. In a *reverse_key*
+These do not: anything else joined with `OR`, `NOT`, `!=`, `CONTAINS`,
+`ILIKE`, `MATCHES`, or conditions on `value` or `size`. In a *reverse_key*
 table nothing does. With integer keys, numbers narrow the scan if the order of
 the bytes matches that of the numbers: native integers in an *integerkey*
 table, or a big-endian format in a normal one.
@@ -580,6 +581,12 @@ range, so adding a condition on `key` speeds up any query.
 
 `SELECT COUNT(*) FROM table`, without `WHERE`, is immediate, because LMDB keeps
 the count. In `@main` it reads the records, to leave out the tables.
+
+`ORDER BY key LIMIT n` stops as soon as it has enough records, and so does
+`ORDER BY key DESC LIMIT n`, which gives the last ones. If the keys are texts,
+the latter first has to go through them, but not through the values, to check
+that there are none of other kinds. If some are bytes or JSON, in *reverse_key*
+tables, and with `DESC` in *dupsort* ones, all the records are read.
 
 ## Backups
 

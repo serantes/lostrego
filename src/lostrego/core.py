@@ -355,8 +355,12 @@ def table_names(env, txn):
     if main.flags(txn).get('dupsort'):
         return []
     with txn.cursor(main) as cursor:
-        return [key.decode('utf-8', 'surrogateescape')
-                for key, value in cursor if is_subdb(env, txn, key, value)]
+        # The size is checked here too because calling a function for each
+        # record would be slow if there are many.
+        candidates = (bytes(key) for key, value in cursor
+                      if len(value) == SUBDB_RECORD_SIZE
+                      and is_subdb(env, txn, bytes(key), value))
+        return [key.decode('utf-8', 'surrogateescape') for key in candidates]
 
 
 def table_flags(database, txn):
@@ -596,17 +600,17 @@ class LmdbManager:
                 self._stale = True
                 raise
 
-    def _begin(self, write):
+    def _begin(self, write, buffers=False):
         if write and self.readonly:
             raise ManagerError('The database is open read-only')
         while True:
             self._update_env()
             try:
-                txn = self.env.begin(write=write)
+                txn = self.env.begin(write=write, buffers=buffers)
             except lmdb.MapResizedError:
                 # Another application grew the map: adopt its size.
                 self.env.set_mapsize(0)
-                txn = self.env.begin(write=write)
+                txn = self.env.begin(write=write, buffers=buffers)
             # The file may have been replaced while waiting for the lock, and
             # what is written to the old one would be lost.
             if not write or self.file_id == identify(
@@ -615,13 +619,27 @@ class LmdbManager:
             txn.abort()
 
     @contextmanager
-    def read(self):
-        """Read transaction: a snapshot that blocks nobody."""
-        txn = self._begin(False)
+    def read(self, buffers=False):
+        """Read transaction: a snapshot that blocks nobody.
+
+        With ``buffers``, keys and values are ``memoryview`` objects over the
+        database, only valid until the end: what is not used is not read.
+        """
+        txn = self._begin(False, buffers)
         try:
             yield txn
         finally:
             txn.abort()
+
+    def has_large_values(self, name):
+        """Tell whether a table has values stored in pages of their own.
+
+        Avoiding their copy with ``buffers`` pays off; for small values it is
+        slower than copying them.
+        """
+        with self.read() as txn:
+            database = open_table(self.env, txn, name)
+            return txn.stat(database)['overflow_pages'] > 0
 
     @contextmanager
     def write(self):
@@ -922,7 +940,7 @@ class LmdbManager:
 
     def stats(self):
         """Statistics of the environment and its tables."""
-        with self.read() as txn:
+        with self.read(self.has_large_values(None)) as txn:
             tables = self._tables(txn)
             info, stat = self.env.info(), self.env.stat()
         used = info['last_pgno'] + 1
