@@ -244,9 +244,31 @@ long one. *Help* shows a summary of the syntax.
 A query sees a snapshot of the database: changes committed while it runs do
 not affect it.
 
+### Suggestions
+
+While you type, a list offers the names that fit where the cursor is:
+
+- after `FROM`, the tables;
+- after `value.`, the fields of the JSON values. Choose one, type another
+  period and the list shows what is inside it, and so on until the path is
+  complete: `value.address.city`;
+- elsewhere, `key`, `value`, `size`, the names given with `AS`, the functions
+  and the keywords.
+
+**Ctrl+Space** shows the list at any time. The arrow keys move through it,
+Enter or Tab writes the chosen name, Esc closes the list and typing narrows
+it. Names that need double quotes are written with them.
+
+The fields are those of the table in `FROM` or, if it is not written yet, of
+the table selected on the left. To be quick, only the first and the last 300
+records are read, so a field that only appears in the middle of the table may
+be missing from the list; it can be used all the same. Of each JSON list, the
+first 10 elements are offered. While another query is running the fields take
+until it finishes to appear.
+
 ### Last queries
 
-The list to the right of the editor keeps the last 50 queries run, the most
+The *Last queries* list, to the right of the editor, keeps the last 50 queries run, the most
 recent first. When it is full, the oldest one leaves. Running a query that is
 already in the list moves it to the top, and those with syntax errors are not
 kept.
@@ -257,25 +279,42 @@ from list*, or the Del key, removes the selected ones; several can be selected
 with Ctrl or Shift. The list is the same for every database and is kept when
 you quit.
 
+### Saved queries
+
+The *Saved* list, next to *Last queries*, keeps the queries you want to have
+at hand, sorted by name. They are the same for every database and never leave
+the list by themselves.
+
+- *Save…*, under the editor, or **Ctrl+S** saves the query in the editor. If
+  it came from a saved query, that name is proposed; using an existing name
+  replaces its query, after asking.
+- *New…* writes one without touching the editor.
+- *Edit…*, or F2, changes the name and the text of the selected one.
+- *Delete*, or the Del key, deletes it, after asking.
+
+Click a saved query, or press Enter on it, to put it in the editor.
+
 ### Syntax
 
 ```
-SELECT * | COUNT(*) | field [, field...]
+SELECT [DISTINCT] * | expression [AS name] [, ...]
     FROM table [WHERE condition]
-    [ORDER BY field [ASC | DESC]] [LIMIT n [OFFSET n]]
+    [GROUP BY expression [, ...]] [HAVING condition]
+    [ORDER BY expression [ASC | DESC] [NULLS FIRST | NULLS LAST] [, ...]]
+    [LIMIT n [OFFSET n]]
 
 DELETE FROM table [WHERE condition]
 ```
 
 Keywords can be written in upper or lower case, and a final `;` is optional.
-Only one query runs at a time. There are no joins, no functions other than
-`COUNT(*)`, and no `INSERT` or `UPDATE`: use the *Data* tab to add and edit.
+Only one query runs at a time. There are no joins, subqueries or `UNION`, and
+no `INSERT` or `UPDATE`: use the *Data* tab to add and edit.
 
 ### Tables and fields
 
 The main table is `@main`. A table name must go in double quotes if it has
 spaces or special characters, contains two hyphens in a row, starts with a
-digit or is a keyword:
+digit or is one of the main keywords:
 
 ```sql
 SELECT * FROM "my table"
@@ -291,6 +330,33 @@ SELECT * FROM "my table"
 
 A path that needs special characters also goes in double quotes, including the
 beginning: `"value.first name"`. `*` is the same as `key, value`.
+
+### Names for the columns
+
+`AS` gives a name to a column. With spaces or special characters, it goes in
+double quotes and is kept exactly as written:
+
+```sql
+SELECT value.name AS "Full  name", value.age AS age FROM people
+  WHERE age >= 18 ORDER BY age DESC, "Full  name"
+```
+
+The name can be used in the rest of the query. If it is also the name of a
+field, `ORDER BY` uses the column and the other clauses use the field.
+
+### Order
+
+`ORDER BY` takes one or more criteria separated by commas, each one with its
+own `ASC` (the default) or `DESC`. A criterion can be a field, a name given
+with `AS`, the number of a column or any expression:
+
+```sql
+SELECT key, value.city, value.age FROM people
+  ORDER BY value.city ASC, value.age DESC, 1
+```
+
+Null or missing fields go first, or last with `DESC`. `NULLS FIRST` and `NULLS
+LAST` change it. After them come the numbers, the texts and the rest.
 
 ### Literals
 
@@ -328,6 +394,68 @@ Some details worth knowing:
   `!=`. Use `IS NULL` to find those records.
 - `CONTAINS`, `LIKE` and the like, applied to a value that is a JSON document,
   search its text.
+
+Both sides can be any expression: `value.sold > value.stock * 2`.
+
+### Calculations and functions
+
+`+`, `-`, `*`, `/` and `%` (remainder) work with numbers, also if they are
+stored as text, and `||` joins texts. A name can contain hyphens, so leave
+spaces around the minus sign: `value.a - value.b`. A division between integers
+is only an integer if it is exact.
+
+| Function | Result |
+| --- | --- |
+| `LOWER(x)`, `UPPER(x)` | In lower or upper case |
+| `TRIM(x)` | Without spaces at the ends |
+| `SUBSTR(x, start, length)` | Part of a text. The first character is 1; a negative start counts from the end; the length is optional |
+| `REPLACE(x, 'a', 'b')` | With every `a` replaced by `b` |
+| `LENGTH(x)` | Characters of a text, elements of a list or document |
+| `ABS(x)`, `ROUND(x, digits)` | Absolute value, and rounded; the digits are optional |
+| `COALESCE(a, b, …)` | The first one that is not null |
+| `TYPEOF(x)` | `text`, `integer`, `real`, `boolean`, `array`, `object`, `bytes` or `null` |
+| `CAST(x AS type)` | Converted to `INTEGER`, `REAL` or `TEXT` |
+| `DATE(x)`, `DATETIME(x)` | UTC date, or date and time, of a Unix time in seconds; if it is in milliseconds, divide it by 1000 |
+| `NOW()` | Current Unix time in seconds |
+| `CASE WHEN condition THEN a ELSE b END` | One value or another; `WHEN` can be repeated and `ELSE` is optional |
+
+If an operand is null, or does not suit the function, the result is null.
+
+```sql
+SELECT key, value.price * value.units AS total,
+       CASE WHEN value.units > 100 THEN 'large' ELSE 'small' END AS "Order size"
+  FROM orders WHERE DATE(value.created / 1000) >= '2026-01-01'
+```
+
+### Groups
+
+These functions summarize several rows. They ignore nulls:
+
+| Function | Result |
+| --- | --- |
+| `COUNT(*)` | Number of records |
+| `COUNT(x)` | Number of records where it is not null |
+| `SUM(x)`, `AVG(x)` | Sum and average of the numbers |
+| `MIN(x)`, `MAX(x)` | Lowest and highest value |
+| `GROUP_CONCAT(x, ', ')` | The values joined; the separator is optional |
+
+With `DISTINCT` each different value counts once: `COUNT(DISTINCT value.city)`.
+
+`GROUP BY` gives a row for each different value of its expressions; without
+it, there is a single row. `HAVING` is a condition on the groups, as `WHERE`
+is on the records. Any field outside those functions must be in `GROUP BY`.
+
+```sql
+SELECT value.city AS city, COUNT(*) AS people, ROUND(AVG(value.age), 1)
+  FROM people WHERE value.active = true
+  GROUP BY city HAVING people > 10 ORDER BY people DESC, city
+```
+
+`SELECT DISTINCT` leaves out the repeated rows:
+
+```sql
+SELECT DISTINCT value.city, value.country FROM people ORDER BY 2, 1
+```
 
 ### Comments
 
@@ -405,6 +533,8 @@ These conditions narrow the scan, alone or joined with `AND`:
 - `key` with `=`, `<`, `<=`, `>`, `>=` or `BETWEEN`
 - `key PREFIX 'text'`
 - `key LIKE 'text%'`, up to the first `%` or `_`
+
+The other side has to be a literal, not a calculation.
 
 These do not: anything joined with `OR`, `IN`, `NOT`, `!=`, `CONTAINS`,
 `ILIKE`, `MATCHES`, or conditions on `value` or `size`. In a *reverse_key*
@@ -538,6 +668,8 @@ in the original ones:
 | Ctrl+Q | Quit |
 | F5 | Refresh |
 | F9, Ctrl+Enter | Run query |
+| Ctrl+S | Save query |
+| Ctrl+Space | Suggest names |
 | F1 | This manual |
 
 They can vary with the desktop. The shortcuts of the *Data* and *Query*
@@ -546,7 +678,8 @@ buttons only work while their tab is visible.
 ### Where they are stored
 
 On Linux, in `~/.config/iserantes/lostrego/Lostrego.conf`: the history, the
-last queries, the shortcuts you have changed and the last backup folder.
+last queries, the saved ones, the shortcuts you have changed and the last
+backup folder.
 Nothing is stored in your databases.
 
 Versions up to 0.2.0 used `~/.config/lostrego/Lostrego.conf`. To keep those

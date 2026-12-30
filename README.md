@@ -70,7 +70,8 @@ the application with a given database, and for the open test file.
 | Path | Contents |
 | --- | --- |
 | `src/lostrego/core.py` | Qt-free core: tables, records, backups and maintenance |
-| `src/lostrego/query.py` | Query language |
+| `src/lostrego/query.py`, `expressions.py` | Query language |
+| `src/lostrego/completion.py`, `editor.py` | Suggestions while typing a query |
 | `src/lostrego/worker.py` | Thread that runs every LMDB operation |
 | `src/lostrego/widgets.py`, `dialogs.py`, `main_window.py` | Interface |
 | `src/lostrego/help.py`, `src/lostrego/docs/` | Manual window and its text |

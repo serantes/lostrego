@@ -45,7 +45,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import __version__, core
+from . import __version__, completion, core
 from . import query as query_language
 from .constants import APP_NAME, MIB, ORGANIZATION, SETTINGS_NAME
 from .dialogs import (
@@ -53,10 +53,12 @@ from .dialogs import (
     RecordDialog,
     RestoreDialog,
     RowDialog,
+    SavedQueryDialog,
     SettingsDialog,
     ShortcutsDialog,
     TableDialog,
 )
+from .editor import QueryEdit
 from .help import ManualWindow, about_text
 from .widgets import (
     GridModel,
@@ -73,24 +75,36 @@ MAX_RECENT_QUERIES = 50
 SLOW_JOB_SECONDS = 1.0
 
 QUERY_HELP = '''<p><b>Syntax</b></p>
-<pre>SELECT * | COUNT(*) | field, ...
+<pre>SELECT [DISTINCT] * | expression [AS name], ...
   FROM table [WHERE condition]
-  [ORDER BY field [DESC]] [LIMIT n [OFFSET n]]
+  [GROUP BY expression, ...] [HAVING condition]
+  [ORDER BY expression [ASC | DESC] [NULLS FIRST | LAST], ...]
+  [LIMIT n [OFFSET n]]
 DELETE FROM table [WHERE condition]</pre>
 <p><b>DELETE without WHERE deletes every record in the table.</b></p>
 <p><b>Fields:</b> key, value, size and, if the value is JSON,
 value.customer.name or value.lines.0.price</p>
+<p><b>Names:</b> value.name AS "Full name", which can then be used in the
+rest of the query</p>
 <p><b>Operators:</b> = != &lt; &lt;= &gt; &gt;= PREFIX CONTAINS LIKE ILIKE
 MATCHES BETWEEN IN IS NULL AND OR NOT</p>
+<p><b>Calculations:</b> + - * / % and || to join texts. Leave spaces around
+the hyphen.</p>
+<p><b>Aggregates:</b> COUNT(*) COUNT SUM AVG MIN MAX GROUP_CONCAT, also with
+DISTINCT</p>
+<p><b>Functions:</b> ABS COALESCE DATE DATETIME LENGTH LOWER NOW REPLACE ROUND
+SUBSTR TRIM TYPEOF UPPER, CAST(x AS INTEGER | REAL | TEXT),
+CASE WHEN condition THEN x ELSE y END</p>
 <p><b>Values:</b> 'text', 12, 1.5, true, false, null, X'00ff'</p>
 <p><b>Comments:</b> -- to the end of the line, /* block */</p>
 <p>The main table is <b>@main</b>. Names with special characters go in
 double quotes.</p>
-<pre>SELECT key, value.name FROM people
+<pre>SELECT value.city AS "City", COUNT(*) AS people FROM people
   WHERE key PREFIX 'p:' AND value.age &gt;= 18
-  ORDER BY value.age DESC LIMIT 50</pre>
+  GROUP BY value.city ORDER BY people DESC, "City" LIMIT 50</pre>
 <p>Conditions on key joined with AND are fast. Anything else scans the
-whole table.</p>'''
+whole table.</p>
+<p><b>Ctrl+Space</b> suggests tables, fields and keywords.</p>'''
 
 
 class MainWindow(QMainWindow):
@@ -123,6 +137,9 @@ class MainWindow(QMainWindow):
         self.codecs = {}
         self.result = None
         self.manual = None
+        self.members = {}  # Names in the JSON of each table, to suggest.
+        self.members_asked = set()
+        self.saved_name = ''  # Saved query put in the editor.
 
         self.setWindowTitle(WINDOW_TITLE)
         self.resize(1180, 720)
@@ -306,15 +323,16 @@ class MainWindow(QMainWindow):
         tab = QWidget()
         layout = QVBoxLayout(tab)
         splitter = QSplitter(Qt.Orientation.Vertical)
-        self.query_edit = QPlainTextEdit()
-        self.query_edit.setFont(QFontDatabase.systemFont(
-            QFontDatabase.SystemFont.FixedFont))
+        self.query_edit = QueryEdit(self.suggest)
         self.query_edit.setPlaceholderText(
             "SELECT key, value.name FROM people WHERE key PREFIX 'p:' "
             'LIMIT 50')
         upper = QSplitter(Qt.Orientation.Horizontal)
         upper.addWidget(self.query_edit)
-        upper.addWidget(self.build_query_history())
+        lists = QTabWidget()
+        lists.addTab(self.build_query_history(), 'Last queries')
+        lists.addTab(self.build_saved_queries(), 'Saved')
+        upper.addWidget(lists)
         upper.setStretchFactor(0, 1)
         upper.setSizes([620, 280])
         splitter.addWidget(upper)
@@ -328,12 +346,15 @@ class MainWindow(QMainWindow):
         self.view_button = make_button('View…', self.view_row,
                                        'Shows the fields of the row')
         self.export_button = make_button('Export…', self.export_result)
+        self.save_button = make_button(
+            'Save…', self.save_query,
+            'Saves the query in the editor with a name')
         self.help_button = make_button('Help', self.show_help)
         self.query_label = QLabel()
         self.query_label.setWordWrap(True)
         for button in (self.run_button, self.cancel_button,
                        self.view_button, self.export_button,
-                       self.help_button):
+                       self.save_button, self.help_button):
             row.addWidget(button)
         row.addWidget(self.query_label, 1)
         lower_layout.addLayout(row)
@@ -352,7 +373,6 @@ class MainWindow(QMainWindow):
         """List of the last queries run, next to the editor."""
         panel = QWidget()
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(0, 0, 0, 0)
         self.query_list = QListWidget()
         self.query_list.setAlternatingRowColors(True)
         self.query_list.setSelectionMode(
@@ -362,20 +382,54 @@ class MainWindow(QMainWindow):
         self.forget_button = make_button(
             'Remove from list', self.forget_queries,
             'Removes the selected queries (Del)')
-        action = QAction('Remove from list', self.query_list)
-        action.setShortcut(QKeySequence(Qt.Key.Key_Delete))
-        action.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
-        action.triggered.connect(lambda _=False: self.forget_queries())
-        self.query_list.addAction(action)
-        self.query_list.setContextMenuPolicy(
-            Qt.ContextMenuPolicy.ActionsContextMenu)
+        self.add_list_action(self.query_list, 'Remove from list',
+                             self.forget_queries, Qt.Key.Key_Delete)
         self.query_list.itemSelectionChanged.connect(
             lambda: self.forget_button.setEnabled(
                 bool(self.query_list.selectedItems())))
-        layout.addWidget(QLabel('Last queries'))
         layout.addWidget(self.query_list)
         layout.addWidget(self.forget_button)
         self.fill_queries()
+        return panel
+
+    @staticmethod
+    def add_list_action(view, text, slot, key):
+        """Add an action to the context menu of a list."""
+        action = QAction(text, view)
+        action.setShortcut(QKeySequence(key))
+        action.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
+        action.triggered.connect(lambda _=False: slot())
+        view.addAction(action)
+        view.setContextMenuPolicy(Qt.ContextMenuPolicy.ActionsContextMenu)
+
+    def build_saved_queries(self):
+        """List of the queries saved with a name."""
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        self.saved_list = QListWidget()
+        self.saved_list.setAlternatingRowColors(True)
+        self.saved_list.itemClicked.connect(self.use_saved)
+        self.saved_list.itemActivated.connect(self.use_saved)
+        row = QHBoxLayout()
+        self.new_saved_button = make_button(
+            'New…', self.new_saved, 'Writes and saves another query')
+        self.edit_saved_button = make_button(
+            'Edit…', self.edit_saved,
+            'Changes the name and the text of the query (F2)')
+        self.delete_saved_button = make_button(
+            'Delete', self.delete_saved, 'Deletes the saved query (Del)')
+        for button in (self.new_saved_button, self.edit_saved_button,
+                       self.delete_saved_button):
+            row.addWidget(button)
+        self.add_list_action(self.saved_list, 'Edit…', self.edit_saved,
+                             Qt.Key.Key_F2)
+        self.add_list_action(self.saved_list, 'Delete', self.delete_saved,
+                             Qt.Key.Key_Delete)
+        self.saved_list.currentItemChanged.connect(
+            lambda *_: self.update_saved_buttons())
+        layout.addWidget(self.saved_list)
+        layout.addLayout(row)
+        self.fill_saved()
         return panel
 
     def build_maintenance_tab(self):
@@ -442,6 +496,7 @@ class MainWindow(QMainWindow):
                 ('cancel', 'Cancel query', self.cancel_button, []),
                 ('view', 'View row…', self.view_button, []),
                 ('export', 'Export result…', self.export_button, []),
+                ('save_query', 'Save query…', self.save_button, ['Ctrl+S']),
                 ('add', 'Add record…', self.add_button, []),
                 ('edit', 'Edit record…', self.edit_button, []),
                 ('delete', 'Delete records', self.delete_button, []),
@@ -455,6 +510,12 @@ class MainWindow(QMainWindow):
             # Attached to its tab, it only works while the tab is visible.
             button.parentWidget().addAction(action)
             self.shortcut_actions[name] = action
+        action = QAction('Suggest names', self.query_edit)
+        action.setShortcut('Ctrl+Space')
+        action.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
+        action.triggered.connect(lambda _=False: self.query_edit.suggest())
+        self.query_edit.addAction(action)
+        self.shortcut_actions['suggest'] = action
         self.default_shortcuts = {
             name: self.shortcut_texts(action)
             for name, action in self.shortcut_actions.items()}
@@ -730,6 +791,8 @@ class MainWindow(QMainWindow):
         self.page, self.positions = None, [None]
         self.page_filter, self.codecs = (b'', None), {}
         self.result = None
+        self.members, self.members_asked = {}, set()
+        self.query_edit.hide_popup()
         self.shown_txnid = 0
         self.tree.clear()
         self.data_model.load([], [])
@@ -1138,7 +1201,11 @@ class MainWindow(QMainWindow):
         """Put a query from the list in the editor, without running it."""
         if len(self.query_list.selectedItems()) > 1:
             return  # Selecting several, to remove them.
-        text = item.data(Qt.ItemDataRole.UserRole)
+        self.saved_name = ''
+        self.put_query(item.data(Qt.ItemDataRole.UserRole))
+
+    def put_query(self, text):
+        """Replace the text of the editor."""
         if text != self.query_edit.toPlainText():
             # Unlike setPlainText, this can be undone.
             cursor = self.query_edit.textCursor()
@@ -1154,8 +1221,132 @@ class MainWindow(QMainWindow):
             if query not in removed])
         self.fill_queries()
 
+    def saved_queries(self):
+        """Queries saved by the user: text of each name."""
+        try:
+            queries = json.loads(self.settings.value('saved_queries', '{}'))
+        except (TypeError, ValueError):
+            return {}
+        return queries if isinstance(queries, dict) else {}
+
+    def store_saved(self, queries, current=''):
+        """Store the saved queries and select one."""
+        self.settings.setValue('saved_queries',
+                               json.dumps(queries, ensure_ascii=False))
+        self.fill_saved(current)
+
+    def fill_saved(self, current=''):
+        """Show the saved queries, sorted by name."""
+        self.saved_list.clear()
+        for name, text in sorted(self.saved_queries().items(),
+                                 key=lambda item: item[0].casefold()):
+            item = QListWidgetItem(name)
+            item.setToolTip(text)
+            self.saved_list.addItem(item)
+            if name == current:
+                self.saved_list.setCurrentItem(item)
+        self.update_saved_buttons()
+
+    def update_saved_buttons(self):
+        """Editing and deleting need a selected query."""
+        selected = self.saved_list.currentItem() is not None
+        self.edit_saved_button.setEnabled(selected)
+        self.delete_saved_button.setEnabled(selected)
+
+    def use_saved(self, item):
+        """Put a saved query in the editor, without running it."""
+        self.saved_name = item.text()
+        self.put_query(self.saved_queries().get(item.text(), ''))
+
+    def save_query(self):
+        """Save the query in the editor, new or replacing another."""
+        dialog = SavedQueryDialog('Save query', self.saved_name,
+                                  self.query_edit.toPlainText(), parent=self)
+        if not dialog.exec():
+            return
+        name, text = dialog.values()
+        queries = self.saved_queries()
+        existing = next((other for other in queries
+                         if other.casefold() == name.casefold()), None)
+        if existing is not None:
+            if queries[existing] != text and not self.confirm(
+                    'Save query', f'There is already a query called '
+                    f'"{existing}". Replace it?'):
+                return
+            del queries[existing]
+        self.saved_name = name
+        self.store_saved(queries | {name: text}, name)
+
+    def new_saved(self):
+        """Write and save a query, apart from the editor."""
+        queries = self.saved_queries()
+        dialog = SavedQueryDialog('New saved query', used=queries,
+                                  parent=self)
+        if dialog.exec():
+            name, text = dialog.values()
+            self.store_saved(queries | {name: text}, name)
+
+    def edit_saved(self):
+        """Change the name and the text of a saved query."""
+        item = self.saved_list.currentItem()
+        if item is None:
+            return
+        old, queries = item.text(), self.saved_queries()
+        text = queries.pop(old, '')
+        dialog = SavedQueryDialog('Edit saved query', old, text, queries,
+                                  self)
+        if dialog.exec():
+            name, new_text = dialog.values()
+            if self.saved_name == old:
+                self.saved_name = name
+            self.store_saved(queries | {name: new_text}, name)
+
+    def delete_saved(self):
+        """Delete a saved query."""
+        item = self.saved_list.currentItem()
+        if item is None or not self.confirm(
+                'Delete saved query', f'Delete the query "{item.text()}"?'):
+            return
+        name, queries = item.text(), self.saved_queries()
+        queries.pop(name, None)
+        if self.saved_name == name:
+            self.saved_name = ''
+        self.store_saved(queries)
+
+    def suggest(self, context):
+        """Names that can go at a position of the query."""
+        table = completion.query_table(context, self.table)
+        members = {}
+        if table in self.tables:
+            members = self.table_members(table)
+        return completion.suggest(context, self.tables, members)
+
+    def table_members(self, table):
+        """Names in the JSON values of a table, as far as is known.
+
+        They are read in the worker thread, the first time and whenever the
+        database has changed; the suggestions are updated on arrival.
+        """
+        codec = self.codecs.get(table, ('auto', 'auto'))[1]
+        source = table, codec
+        txnid, members = self.members.get(source, (None, {}))
+        if txnid != self.shown_txnid and source not in self.members_asked:
+            self.members_asked.add(source)
+            current = self.shown_txnid
+
+            def done(result):
+                self.members_asked.discard(source)
+                self.members[source] = current, result
+                if result != members:
+                    self.query_edit.refresh_suggestions()
+
+            self.submit('Read fields', lambda: completion.sample_fields(
+                self.manager, table, codec), done, quiet=True)
+        return members
+
     def run_query(self):
         """Run the typed query."""
+        self.query_edit.hide_popup()
         try:
             query = query_language.parse(self.query_edit.toPlainText())
         except query_language.QueryError as exc:

@@ -1,0 +1,296 @@
+"""Query language: names, order, groups, functions and suggestions."""
+
+import json
+
+import pytest
+
+from lostrego import completion, core, query
+
+PEOPLE = [
+    {'name': 'Ana', 'age': 30, 'city': 'Lugo', 'pay': 10.5, 'ts': 0},
+    {'name': 'Brais', 'age': 25, 'city': 'Vigo', 'pay': '20', 'min': 26},
+    {'name': 'Carme', 'age': 30, 'city': 'Vigo', 'pay': None},
+    {'name': 'Duarte', 'age': 41, 'city': 'Lugo', 'pay': 2,
+     'address': {'street': 'Rúa', 'zip code': 1}, 'tags': ['x', 'y']},
+    {'name': 'Eva', 'age': 25},
+]
+
+
+def create(folder):
+    """Database with a few JSON documents."""
+    manager = core.LmdbManager()
+    manager.create(folder / 'db', map_size=2 ** 22)
+    for name in ('people', 'group', 'my table'):
+        manager.create_table(name)
+    for index, person in enumerate(PEOPLE):
+        manager.save_record('people', b'p:%d' % index,
+                            json.dumps(person).encode())
+    return manager
+
+
+@pytest.fixture(name='db', scope='module')
+def db_fixture(tmp_path_factory):
+    """Database shared by the tests that only read it."""
+    manager = create(tmp_path_factory.mktemp('shared'))
+    yield manager
+    manager.close()
+
+
+@pytest.fixture(name='own_db')
+def own_db_fixture(tmp_path):
+    """Database that a test can change."""
+    manager = create(tmp_path)
+    yield manager
+    manager.close()
+
+
+def run(db, text):
+    """Run a query."""
+    return query.execute(db, query.parse(text))
+
+
+def names(db, rest):
+    """First letters of the names a query returns."""
+    return ''.join(row[0][0] for row in run(
+        db, f'SELECT value.name FROM people {rest}').rows)
+
+
+@pytest.mark.parametrize('order, expected', [
+    ('value.age, value.name', 'BEACD'),
+    ('value.age ASC, value.name DESC', 'EBCAD'),
+    ('value.age DESC, value.name', 'DACBE'),
+    ('value.age desc, value.name desc', 'DCAEB'),
+    ('value.city, value.age DESC, key', 'EDACB'),
+    ('value.city DESC, value.age, key', 'BCADE'),
+    ('value.city NULLS LAST, value.age DESC', 'DACBE'),
+    ('value.city DESC NULLS FIRST, value.age', 'EBCAD'),
+    ('value.age DESC', 'DACBE'),  # Ties keep the order of the keys.
+    ('1 DESC', 'EDCBA'),
+    ('LENGTH(value.name), 1 DESC', 'EACBD'),
+    ('value.age, value.name LIMIT 2 OFFSET 1', 'EA'),
+])
+def test_order(db, order, expected):
+    """Several criteria, each one with its direction."""
+    assert names(db, f'ORDER BY {order}') == expected
+
+
+def test_alias(db):
+    """Names given with AS, spaces included, in the whole query."""
+    result = run(db, 'SELECT value.name AS "eS  ESPACIO", value.age AS Age, '
+                     "key AS 'a b' FROM people WHERE age > 25 AND "
+                     '"a b" > \'p:0\' ORDER BY AGE DESC, "eS  ESPACIO"')
+    assert result.columns == ['eS  ESPACIO', 'Age', 'a b']
+    assert result.rows == [['Duarte', 41, 'p:3'], ['Carme', 30, 'p:2']]
+    assert result.ranged  # The name of key also narrows the scan.
+    # In ORDER BY the name hides the field; in WHERE it does not.
+    result = run(db, 'SELECT value.name AS key FROM people '
+                     "WHERE key < 'p:2' ORDER BY key DESC")
+    assert result.rows == [['Brais'], ['Ana']]
+
+
+def test_columns(db):
+    """Titles of the columns without a name."""
+    result = run(db, 'SELECT *, value.name, UPPER( value.name ) /* x */\n '
+                     '|| \'!\', COUNT AS n FROM people'.replace(
+                         'COUNT AS n', '1 AS n'))
+    assert result.columns == ['key', 'value', 'value.name',
+                              "UPPER( value.name ) || '!'", 'n']
+    assert result.rows[0][2:] == ['Ana', 'ANA!', 1]
+    assert run(db, 'SELECT COUNT(*) FROM people').columns == ['count']
+
+
+def test_groups(db):
+    """Aggregates, with and without GROUP BY."""
+    assert run(db, 'SELECT COUNT(*), COUNT(value.city), '
+                   'COUNT(DISTINCT value.city), SUM(value.pay), '
+                   'AVG(value.age), MIN(value.name), MAX(value.age) '
+                   'FROM people').rows == [
+        [5, 4, 2, 32.5, 30.2, 'Ana', 41]]
+    result = run(db, 'SELECT value.city AS city, COUNT(*) AS n, '
+                     'SUM(value.age) / COUNT(*) AS mean, '
+                     "GROUP_CONCAT(value.name, '; ') "
+                     'FROM people GROUP BY city HAVING city IS NOT NULL '
+                     'ORDER BY n DESC, city DESC')
+    assert result.rows == [['Vigo', 2, 27.5, 'Brais; Carme'],
+                           ['Lugo', 2, 35.5, 'Ana; Duarte']]
+    assert run(db, 'SELECT value.age, COUNT(*) FROM people GROUP BY 1 '
+                   'HAVING COUNT(*) > 1 ORDER BY COUNT(*), 1 DESC'
+               ).rows == [[30, 2], [25, 2]]
+    empty = "FROM people WHERE key = 'none'"
+    assert run(db, f'SELECT COUNT(*), SUM(size), MAX(key) {empty}'
+               ).rows == [[0, None, None]]
+    assert run(db, f'SELECT key, COUNT(*) {empty} GROUP BY key').rows == []
+
+
+def test_distinct(db):
+    """DISTINCT, also with order and limit."""
+    assert run(db, 'SELECT DISTINCT value.city FROM people').rows == [
+        ['Lugo'], ['Vigo'], [None]]
+    assert run(db, 'SELECT DISTINCT value.age AS a FROM people '
+                   'ORDER BY a DESC LIMIT 2').rows == [[41], [30]]
+
+
+@pytest.mark.parametrize('expression, expected', [
+    ('1 + 2 * 3', 7), ('(1 + 2) * 3', 9), ('7 / 2', 3.5), ('6 / 2', 3),
+    ('7 % 4', 3), ('5 -3', 2), ('5-3', 2), ('- (2 + 1)', -3), ('-2', -2),
+    ('1 / 0', None), ("'a' || 1 + 1", 'a2'), ("'a' + 1", None),
+    ('value.age -1', 29), ('value.pay * 2', 21.0), ('value.no + 1', None),
+    ("UPPER('ñ') || lower('Ñ')", 'Ññ'), ("LENGTH('año')", 3),
+    ("SUBSTR('abcdef', 2, 3)", 'bcd'), ("SUBSTR('abcdef', -2)", 'ef'),
+    ("TRIM('  a ')", 'a'), ("REPLACE('aXa', 'X', '-')", 'a-a'),
+    ('ROUND(2.5)', 3), ('ROUND(-1.255, 2)', -1.26), ('ABS(-3)', 3),
+    ("COALESCE(value.no, null, 'z')", 'z'), ('COALESCE(value.no)', None),
+    ('TYPEOF(value)', 'object'), ('TYPEOF(value.no)', 'null'),
+    ("CAST('12' AS INTEGER) + 1", 13), ('CAST(12 AS TEXT)', '12'),
+    ("CAST('x' AS REAL)", None), ('DATE(value.ts)', '1970-01-01'),
+    ('DATETIME(1e300)', None), ('DATETIME(86400)', '1970-01-02 00:00:00'),
+    ("CASE WHEN value.age > 29 THEN 'old' ELSE 'new' END", 'old'),
+    ("CASE WHEN (value.age + 1) * 2 = 0 THEN 'x' END", None),
+    ('NOW() > 0', None),
+])
+def test_expressions(db, expression, expected):
+    """Calculations and functions."""
+    text = f"SELECT {expression} FROM people WHERE key = 'p:0'"
+    if '> 0' in expression:
+        with pytest.raises(query.QueryError):  # Conditions have no value.
+            run(db, text)
+        return
+    value = run(db, text).rows[0][0]
+    assert value == expected and type(value) is type(expected)
+
+
+@pytest.mark.parametrize('where, expected', [
+    ('value.age < value.min', 'B'),
+    ('value.pay > value.age', ''),
+    ('value.min > value.pay', 'B'),  # A number stored as text.
+    ('value.pay < value.min', 'B'),
+    ('30 <= value.age', 'ACD'),
+    ("'p:3' <= key", 'DE'),
+    ('(value.age + 5) * 2 > 70', 'D'),
+    ('((value.age) > 30 OR (key = \'p:0\'))', 'AD'),
+    ("LOWER(value.name) IN ('ana', LOWER('EVA'))", 'AE'),
+    ("LOWER(value.city) != 'lugo'", 'BC'),
+    ("value.name || value.city LIKE '%aL%'", 'A'),
+    ('value.age BETWEEN 10 + 15 AND 31 - 1', 'ABCE'),
+    ('NOT (value.age = 25)', 'ACD'),
+    ('LENGTH(value.tags) = 2', 'D'),
+    ('LOWER(value.city) IS NULL', 'E'),
+])
+def test_conditions(db, where, expected):
+    """Expressions on both sides of a condition."""
+    assert names(db, f'WHERE {where}') == expected
+
+
+@pytest.mark.parametrize('text, message', [
+    ('SELECT key AS FROM t', 'after AS|double quotes'),
+    ('SELECT key AS limit FROM t', 'double quotes'),
+    ("SELECT key AS X'00' FROM t", 'after AS'),
+    ('SELECT key AS a, size AS a FROM t', 'twice'),
+    ('SELECT key FROM t ORDER BY key,', 'expected'),
+    ('SELECT key FROM t ORDER BY 2', 'number of a column'),
+    ("SELECT key AS \"a b\" FROM t ORDER BY 'a b'", 'double quotes'),
+    ('SELECT key FROM t ORDER BY key NULLS', 'FIRST or LAST'),
+    ('SELECT key, COUNT(*) FROM t', 'must be in GROUP BY'),
+    ('SELECT COUNT(*) FROM t WHERE COUNT(*) > 1', 'HAVING'),
+    ('DELETE FROM t WHERE MAX(size) > 1', 'HAVING'),
+    ('SELECT MAX(COUNT(*)) FROM t', 'another'),
+    ('SELECT key FROM t GROUP BY COUNT(*)', 'GROUP BY cannot'),
+    ('SELECT NOPE(key) FROM t', 'unknown function'),
+    ('SELECT LOWER(key, 1) FROM t', 'arguments'),
+    ('SELECT CAST(key AS BLOB) FROM t', 'INTEGER'),
+    ('SELECT CASE ELSE 1 END FROM t', 'WHEN'),
+    ('SELECT key FROM t WHERE (key', 'operator'),
+    ('SELECT key FROM t WHERE key = abc', 'single quotes'),
+])
+def test_errors(text, message):
+    """The errors say what to do."""
+    with pytest.raises(query.QueryError, match=message):
+        query.parse(text)
+
+
+def test_new_keywords_as_tables(db):
+    """Tables called like a word added later still need no quotes."""
+    assert run(db, 'SELECT * FROM Group'.lower()).rows == []
+    assert query.parse('SELECT key FROM End').table == 'End'
+    assert query.parse('SELECT key FROM count').table == 'count'
+
+
+def test_delete_with_expression(own_db):
+    """DELETE accepts the same conditions."""
+    parsed = query.parse("DELETE FROM people WHERE UPPER(value.city) = 'VIGO'")
+    assert query.execute_delete(own_db, parsed) == 2
+    assert names(own_db, '') == 'ADE'
+
+
+# -- Suggestions -----------------------------------------------------------
+
+def suggestions(db, text, table='people'):
+    """Suggestions where the text has a vertical bar."""
+    position = text.index('|')
+    context = completion.find_context(text.replace('|', '', 1), position)
+    if context is None:
+        return None
+    found = completion.query_table(context, table)
+    return completion.suggest(
+        context, [None, 'people', 'group', 'my table', 'from'],
+        completion.sample_fields(db, found))
+
+
+@pytest.mark.parametrize('text, expected', [
+    ('SELECT value.| FROM people',
+     ['address', 'age', 'city', 'min', 'name', 'pay', 'tags', 'ts']),
+    ('SELECT value.|', ['address', 'age', 'city', 'min', 'name', 'pay',
+                        'tags', 'ts']),
+    ('SELECT value.A|', ['address', 'age']),
+    ('SELECT value.address.| FROM people', ['street', 'zip code']),
+    ('SELECT "value.address.z| FROM "people"', ['zip code']),
+    ('SELECT value.tags.|', ['0', '1']),
+    ('SELECT value.name.|', []),
+    ('SELECT value.| FROM "my table"', []),
+    ('SELECT value.| FROM missing', []),
+    ('SELECT * FROM |', ['@main', 'people', 'group', 'my table', 'from']),
+    ('SELECT * FROM @|', ['@main']),
+    ('SELECT * FROM PEO|', ['people']),
+    ('SELECT * FROM "my|', ['my table']),
+    ('SELECT * FROM people|', []),
+    ('SEL|', ['SELECT']),
+    ('sel|', ['select']),
+    ('SELECT key FROM people ORD|', ['ORDER BY']),
+    ('SELECT value.age AS "The age" FROM people ORDER BY the|',
+     ['The age', 'then']),
+    ('SELECT key AS si|', []),
+    ("SELECT key FROM people WHERE key = 'val|", None),
+    ('SELECT key -- val|', None),
+    ('SELECT key /* val|', None),
+    ('SELECT key -- x\n , valu|', ['value']),
+])
+def test_suggestions(db, text, expected):
+    """Names according to the position."""
+    found = suggestions(db, text)
+    assert expected == (found if found is None
+                        else [item.label for item in found])
+
+
+def test_suggested_text(db):
+    """What is written is a valid query."""
+    assert [item.text for item in suggestions(db, 'SELECT * FROM |')] == [
+        '@main', 'people', 'group', '"my table"', '"from"']
+    street, code = suggestions(db, 'SELECT value.address.|')
+    assert (street.text, code.text) == (
+        'value.address.street', '"value.address.zip code"')
+    assert not street.has_members
+    assert suggestions(db, 'SELECT value.ad|')[0].has_members
+
+
+def test_sample_limits(own_db):
+    """Both ends are read, and unusable names are left out."""
+    with own_db.write() as txn:
+        table = core.open_table(own_db.env, txn, 'group')
+        for index in range(1000):
+            txn.put(b'%04d' % index, b'{"n%d": 1, "a.b": 1, "": 1}' % index,
+                    db=table)
+    members = completion.sample_fields(own_db, 'group')
+    assert {'n0', 'n999'} <= members.keys()
+    assert not {'a.b', '', 'n500'} & members.keys()
+    assert completion.sample_fields(own_db, 'missing') == {}
+    assert completion.sample_fields(own_db, 'people', 'hex') == {}

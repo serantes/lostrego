@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `ORDER BY` accepts several criteria, each with `ASC` or `DESC`, and `NULLS
+  FIRST` or `NULLS LAST`.
+- `AS` names the columns, with spaces if in double quotes.
+- Queries can use `DISTINCT`, `GROUP BY`, `HAVING`, `COUNT`, `SUM`, `AVG`,
+  `MIN`, `MAX`, `GROUP_CONCAT`, calculations, `CASE`, `CAST` and functions for
+  texts, numbers and dates. Conditions can compare two fields.
+- Queries can be saved with a name, edited, renamed and deleted (Ctrl+S).
+- The query editor suggests tables, keywords and the fields inside the JSON
+  values, following the path (Ctrl+Space).
 - The settings are stored in `~/.config/iserantes/lostrego/`. To keep the
   existing ones, move `~/.config/lostrego/Lostrego.conf` there.
 - `install.sh` installs the program in `~/.local/opt/lostrego`, in its own

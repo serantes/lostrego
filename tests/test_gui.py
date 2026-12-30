@@ -1,21 +1,24 @@
 """Headless window test, with changes made by another process."""
 
+import json
 import subprocess
 import sys
 import time
 
 import pytest
 from PySide6.QtCore import QSettings, Qt
-from PySide6.QtGui import QKeySequence
+from PySide6.QtGui import QKeySequence, QTextCursor
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLineEdit, QMessageBox
+from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QMessageBox
 
 from lostrego import __version__, core, main_window
+from lostrego import query as query_language
 from lostrego.app import parse_args
 from lostrego.constants import ICON_PATH, MIB
 from lostrego.dialogs import (
     RecordDialog,
     RowDialog,
+    SavedQueryDialog,
     SettingsDialog,
     ShortcutsDialog,
 )
@@ -45,6 +48,7 @@ def window_fixture(tmp_path, monkeypatch):
                                     QSettings.Format.IniFormat)
     window.apply_shortcuts()
     window.fill_queries()
+    window.fill_saved()
     window.messages = messages
     window.show()
     window.open_database(str(tmp_path / 'db'))
@@ -449,3 +453,159 @@ def test_row_dialog_fields():
 def test_icon_is_packaged():
     """The icon travels inside the package."""
     assert ICON_PATH.is_file()
+
+
+def test_suggestions(window, tmp_path):
+    """Names appear while typing and are chosen with the keyboard."""
+    app = QApplication.instance()
+    window.save_record('people', b'q', json.dumps(
+        {'home': {'city': 'Lugo', 'full name': {'x': 1}}}).encode(), None)
+    settle(app, window)
+    window.tabs.setCurrentIndex(1)
+    window.activateWindow()
+    edit, popup = window.query_edit, window.query_edit.popup
+    edit.setFocus()
+    settle(app, window)
+
+    def labels():
+        settle(app, window)
+        return [popup.item(row).text() for row in range(popup.count())
+                ] if popup.isVisible() else []
+
+    def press(key, modifier=Qt.KeyboardModifier.NoModifier):
+        QTest.keyClick(edit, key, modifier)
+
+    QTest.keyClicks(edit, 'SELECT value.')
+    assert labels() == ['home', 'name']  # Of the table selected.
+    press(Qt.Key.Key_Return)
+    assert edit.toPlainText() == 'SELECT value.home'
+    assert labels() == []
+    QTest.keyClicks(edit, '.')
+    assert labels() == ['city', 'full name']
+    press(Qt.Key.Key_Down)
+    press(Qt.Key.Key_Tab)
+    assert edit.toPlainText() == 'SELECT "value.home.full name"'
+    QTest.keyClicks(edit, '"')  # Typing the closing quote steps over it.
+    assert edit.toPlainText() == 'SELECT "value.home.full name"'
+    assert edit.textCursor().atEnd()
+    press(Qt.Key.Key_Left)
+    QTest.keyClicks(edit, '.')  # Goes on inside the quotes.
+    assert labels() == ['x']
+    press(Qt.Key.Key_Return)
+    QTest.keyClicks(edit, ' FROM ')
+    assert edit.toPlainText() == 'SELECT "value.home.full name.x" FROM '
+    assert labels() == ['@main', 'people']
+    press(Qt.Key.Key_Escape)
+    assert labels() == []
+    press(Qt.Key.Key_Space, Qt.KeyboardModifier.ControlModifier)
+    assert labels() == ['@main', 'people']
+    QTest.keyClicks(edit, 'people')
+    assert labels() == []  # Already complete.
+    press(Qt.Key.Key_Return)
+    assert edit.toPlainText().endswith('people\n')
+    query_language.parse(edit.toPlainText())
+
+    # An emoji before the word does not move the replacement.
+    edit.setPlainText("SELECT '😀', ")
+    edit.moveCursor(QTextCursor.MoveOperation.End)
+    QTest.keyClicks(edit, 'value.na')
+    assert labels() == ['name']
+    popup.itemClicked.emit(popup.item(0))
+    assert edit.toPlainText() == "SELECT '😀', value.name"
+    QTest.keyClicks(edit, ', val')
+    assert labels() == ['value']
+    window.tabs.setCurrentIndex(0)
+    assert labels() == []
+
+    # New fields are noticed; those of a closed database are forgotten.
+    window.save_record('people', b'r', b'{"newest": 1}', None)
+    settle(app, window)
+    window.tabs.setCurrentIndex(1)
+    edit.setFocus()
+    edit.setPlainText('SELECT ')
+    edit.moveCursor(QTextCursor.MoveOperation.End)
+    QTest.keyClicks(edit, 'value.ne')
+    assert labels() == ['newest']
+    window.close_database()
+    assert labels() == []
+    assert window.members == {}
+
+
+def test_saved_queries(window, monkeypatch):
+    """Saved queries are created, used, changed, renamed and deleted."""
+    answers, problems, questions = [], [], []
+
+    def accept(dialog):
+        name, text = answers.pop(0)
+        for value, field in ((name, dialog.name.setText),
+                             (text, dialog.query.setPlainText)):
+            if value is not None:
+                field(value)
+        problems.append(dialog.problem())
+        return problems[-1] is None
+
+    monkeypatch.setattr(SavedQueryDialog, 'exec', accept)
+    monkeypatch.setattr(MainWindow, 'confirm',
+                        lambda *args: questions.append(args[2]) or True)
+    view, edit = window.saved_list, window.query_edit
+
+    def listed():
+        return [view.item(row).text() for row in range(view.count())]
+
+    assert not window.edit_saved_button.isEnabled()
+    text = 'SELECT key AS "a  b",\n  size FROM people'
+    edit.setPlainText(text)
+    answers.append(('Zeta, "ñ"', None))
+    window.save_button.click()
+    assert window.saved_queries() == {'Zeta, "ñ"': text}
+    answers.append(('alpha', 'SELECT * FROM people'))
+    window.new_saved_button.click()
+    assert listed() == ['alpha', 'Zeta, "ñ"']
+    assert edit.toPlainText() == text  # New… does not touch the editor.
+
+    window.use_saved(view.item(0))
+    assert edit.toPlainText() == 'SELECT * FROM people'
+    edit.setPlainText('SELECT size FROM people')
+    answers.append((None, None))  # Same name: replaces it.
+    window.save_button.click()
+    assert window.saved_queries()['alpha'] == 'SELECT size FROM people'
+    assert 'alpha' in questions[-1]
+
+    assert view.currentItem().text() == 'alpha'
+    answers.append(('ZETA, "Ñ"', None))
+    window.edit_saved_button.click()
+    assert 'already' in problems[-1]
+    answers.append(('  ', None))
+    window.edit_saved_button.click()
+    assert problems[-1] == 'Enter a name.'
+    answers.append(('zz last', 'SELECT 1 FROM people'))
+    window.edit_saved_button.click()
+    assert listed() == ['Zeta, "ñ"', 'zz last']
+    assert view.currentItem().text() == 'zz last'
+    answers.append((None, 'SELECT 2 FROM people'))
+    window.edit_saved_button.click()
+    assert window.saved_queries()['zz last'] == 'SELECT 2 FROM people'
+
+    window.delete_saved_button.click()
+    assert listed() == ['Zeta, "ñ"'] and window.saved_name == ''
+    # It survives a restart.
+    window.settings.sync()
+    window.settings = QSettings(window.settings.fileName(),
+                                QSettings.Format.IniFormat)
+    window.fill_saved()
+    assert window.saved_queries() == {'Zeta, "ñ"': text}
+    window.settings.setValue('saved_queries', '[broken')
+    assert window.saved_queries() == {}
+
+
+def test_result_column_names(window):
+    """Column names reach the grid and the row viewer untouched."""
+    window.query_edit.setPlainText(
+        'SELECT key AS "eS  ESPACIO", size AS "<b>a & b" FROM people LIMIT 1')
+    window.run_query()
+    settle(QApplication.instance(), window)
+    assert window.query_model.columns == ['eS  ESPACIO', '<b>a & b']
+    dialog = RowDialog(window.result.columns, window.result.rows[0])
+    label = dialog.findChildren(QLabel)[1]
+    assert label.text() == '<b>a & b'
+    assert label.textFormat() == Qt.TextFormat.PlainText

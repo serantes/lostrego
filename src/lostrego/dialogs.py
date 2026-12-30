@@ -1,5 +1,6 @@
 """Dialogs to create databases, tables and records, and to restore."""
 
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QFontDatabase, QKeySequence
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -11,6 +12,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QKeySequenceEdit,
+    QLabel,
     QLineEdit,
     QMessageBox,
     QPlainTextEdit,
@@ -337,7 +339,7 @@ class RowDialog(QDialog):
         if core.resolve_codec(raw, 'auto') == 'json':
             combo = QComboBox()
             combo.addItems(['json', JSON_FORMATTED])
-            form.addRow(f'{name} format', combo)
+            form.addRow(self.label(f'{name} format'), combo)
         if combo or len(text) > MAX_LINE_CHARS or not text.isprintable():
             edit = QPlainTextEdit(text)
         else:
@@ -351,9 +353,54 @@ class RowDialog(QDialog):
                 lambda codec: edit.setPlainText(
                     core.format_json(raw) if codec == JSON_FORMATTED
                     else text))
-        form.addRow(name, edit)
+        form.addRow(self.label(name), edit)
         self.edits.append(edit)
         self.combos.append(combo)
+
+    @staticmethod
+    def label(text):
+        """Label that shows a column name as it is."""
+        label = QLabel(text)
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        return label
+
+
+class SavedQueryDialog(FormDialog):
+    """Name and text of a saved query."""
+
+    def __init__(self, title, name='', text='', used=(), parent=None):
+        """Create the dialog.
+
+        Args:
+            title: Window title.
+            name: Initial name.
+            text: Initial query.
+            used: Names that cannot be chosen.
+            parent: Parent widget.
+        """
+        super().__init__(title, parent)
+        self.resize(680, 360)
+        self.used = {name.casefold() for name in used}
+        self.name = QLineEdit(name)
+        self.name.selectAll()
+        self.query = QPlainTextEdit(text)
+        self.query.setFont(QFontDatabase.systemFont(
+            QFontDatabase.SystemFont.FixedFont))
+        self.form.addRow('Name', self.name)
+        self.form.addRow('Query', self.query)
+
+    def problem(self):
+        """Require a new name and a query."""
+        name, text = self.values()
+        if not name:
+            return 'Enter a name.'
+        if name.casefold() in self.used:
+            return f'There is already a query called "{name}".'
+        return None if text else 'Enter the query.'
+
+    def values(self):
+        """Chosen name and query."""
+        return self.name.text().strip(), self.query.toPlainText().strip()
 
 
 class RestoreDialog(FormDialog):

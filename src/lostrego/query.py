@@ -2,13 +2,22 @@
 
 Grammar::
 
-    SELECT * | COUNT(*) | field [, field...]
+    SELECT [DISTINCT] * | expression [AS name] [, ...]
         FROM table [WHERE condition]
-        [ORDER BY field [ASC | DESC]] [LIMIT n [OFFSET n]]
+        [GROUP BY expression [, ...]] [HAVING condition]
+        [ORDER BY expression [ASC | DESC] [NULLS FIRST | LAST] [, ...]]
+        [LIMIT n [OFFSET n]]
     DELETE FROM table [WHERE condition]
 
 Fields: ``key``, ``value``, ``size`` (bytes in the value) and, if the value
 is JSON, paths such as ``value.customer.name`` or ``value.lines.0.price``.
+
+Expressions: fields, literals, ``+ - * / %``, ``||`` to join texts,
+functions, ``CAST(x AS type)`` and ``CASE WHEN ... THEN ... ELSE ... END``.
+The names given with ``AS`` can be used in the rest of the query.
+
+Aggregates: ``COUNT(*)``, ``COUNT``, ``SUM``, ``AVG``, ``MIN``, ``MAX`` and
+``GROUP_CONCAT``, optionally with ``DISTINCT``.
 
 Conditions: ``= != < <= > >=``, ``PREFIX``, ``CONTAINS``, ``LIKE``,
 ``ILIKE``, ``MATCHES`` (regular expression), ``BETWEEN x AND y``,
@@ -27,8 +36,9 @@ requires reading the whole table, because LMDB has no other indexes.
 """
 
 import heapq
-import json
 import re
+import time
+from contextlib import closing
 from dataclasses import dataclass, field
 
 from .core import (
@@ -36,13 +46,29 @@ from .core import (
     MAIN_LABEL,
     NATIVE_SUFFIX,
     CancelledError,
-    ManagerError,
     clear_table,
     decode,
     encode,
     is_subdb,
     open_table,
     table_flags,
+)
+from .expressions import (
+    AGGREGATES,
+    CASTS,
+    COMPARISONS,
+    FUNCTIONS,
+    MISSING,
+    SWAPPED,
+    Node,
+    QueryError,
+    bind,
+    compute,
+    evaluate,
+    find,
+    group_rows,
+    literal,
+    sort_key,
 )
 
 DEFAULT_QUERY_LIMIT = 1000
@@ -54,27 +80,19 @@ TOKEN_RE = re.compile(r'''
   | (?P<quoted>"[^"]+")
   | (?P<number>-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?![\w.]))
   | (?P<name>@?[^\W\d](?:[\w.]|-(?!-))*)
-  | (?P<op><=|>=|!=|<>|[=<>(),*;])
+  | (?P<op><=|>=|!=|<>|\|\||/(?!\*)|[=<>(),*;+%-])
 ''', re.VERBOSE)
 
-KEYWORDS = {
+# Words that cannot be a table name unless quoted.
+RESERVED = {
     'select', 'from', 'where', 'order', 'by', 'limit', 'offset', 'and', 'or',
     'not', 'in', 'is', 'null', 'true', 'false', 'between', 'prefix',
-    'contains', 'like', 'ilike', 'matches', 'asc', 'desc', 'delete', 'count',
+    'contains', 'like', 'ilike', 'matches', 'asc', 'desc', 'delete',
 }
-COMPARISONS = {
-    '=': lambda a, b: a == b,
-    '!=': lambda a, b: a != b,
-    '<': lambda a, b: a < b,
-    '<=': lambda a, b: a <= b,
-    '>': lambda a, b: a > b,
-    '>=': lambda a, b: a >= b,
+KEYWORDS = RESERVED | {
+    'as', 'distinct', 'group', 'having', 'case', 'when', 'then', 'else',
+    'end',
 }
-MISSING = object()
-
-
-class QueryError(ManagerError):
-    """Malformed query."""
 
 
 @dataclass
@@ -84,28 +102,50 @@ class Token:
     kind: str
     value: object
     position: int
+    text: str = ''
+
+    def is_value(self):
+        """Tell whether an operand ends here, so a hyphen is a minus."""
+        return (self.kind in ('name', 'quoted', 'number', 'string')
+                or (self.kind, self.value) in (('op', ')'),
+                                               ('keyword', 'end')))
 
 
 @dataclass
-class Condition:
-    """Node of the condition tree."""
+class Column:
+    """Column of the result."""
 
-    kind: str
-    operands: list = field(default_factory=list)
-    name: str = ''
-    argument: object = None
+    label: str
+    node: Node
+
+
+@dataclass
+class Order:
+    """Sort criterion."""
+
+    node: Node
+    descending: bool = False
+    nulls_first: bool | None = None  # ``None``: null is the lowest value.
 
 
 @dataclass
 class Query:
-    """Parsed query."""
+    """Parsed query.
+
+    If it is ``grouped``, the columns, ``having`` and the order refer to the
+    positions of ``group + aggregates`` in each group.
+    """
 
     action: str
-    table: str | None
-    fields: list
-    where: Condition | None = None
-    order: str | None = None
-    descending: bool = False
+    table: str | None = None
+    columns: list = field(default_factory=list)
+    where: Node | None = None
+    distinct: bool = False
+    grouped: bool = False
+    group: list = field(default_factory=list)
+    aggregates: list = field(default_factory=list)
+    having: Node | None = None
+    order: list = field(default_factory=list)
     limit: int | None = None
     offset: int = 0
 
@@ -140,6 +180,12 @@ def tokenize(text):
                 raise QueryError('Comment without closing */')
             raise QueryError(f'Cannot understand "{text[position:][:15]}"')
         kind, value = match.lastgroup, match.group()
+        if (kind == 'number' and value[0] == '-' and tokens
+                and tokens[-1].is_value()):
+            # In "a -1" the hyphen is a subtraction, not a sign.
+            tokens.append(Token('op', '-', position, '-'))
+            position += 1
+            continue
         if kind == 'string':
             value = value[1:-1].replace("''", "'")
         elif kind == 'blob':
@@ -157,7 +203,7 @@ def tokenize(text):
         elif kind == 'op' and value == '<>':
             value = '!='
         if kind != 'space':
-            tokens.append(Token(kind, value, position))
+            tokens.append(Token(kind, value, position, match.group()))
         position = match.end()
     while tokens and tokens[-1].kind == 'op' and tokens[-1].value == ';':
         tokens.pop()
@@ -171,6 +217,9 @@ class Parser:
     def __init__(self, text):
         self.tokens = tokenize(text)
         self.index = 0
+        self.aliases = {}
+        # In ORDER BY a name given with AS hides a field called the same.
+        self.alias_first = False
 
     @property
     def token(self):
@@ -199,45 +248,146 @@ class Parser:
     def parse(self):
         """Parse the whole query."""
         if self.accept('delete'):
+            query = Query('delete')
             self.expect('from')
-            query = Query('delete', self.table(), [])
-            if self.accept('where'):
-                query.where = self.condition()
+            query.table = self.table()
+            query.where = self.where()
         else:
             self.expect('select')
             query = self.select()
         if self.token.kind != 'end':
             self.fail('unexpected text')
+        if query.action == 'select':
+            self.resolve_groups(query)
         return query
 
     def select(self):
         """Parse what follows SELECT."""
-        action, fields = 'select', []
-        if self.accept('*'):
-            fields = ['key', 'value']
-        elif self.accept('count'):
-            for symbol in '(*)':
-                self.expect(symbol)
-            action = 'count'
-        else:
-            fields.append(self.field())
-            while self.accept(','):
-                fields.append(self.field())
+        query = Query('select')
+        query.distinct = self.accept('distinct') is not None
+        query.columns = self.column()
+        while self.accept(','):
+            query.columns += self.column()
         self.expect('from')
-        query = Query(action, self.table(), fields)
-        if self.accept('where'):
-            query.where = self.condition()
-        if action == 'count':
-            return query
+        query.table = self.table()
+        query.where = self.where()
+        if self.accept('group'):
+            self.expect('by')
+            query.group = self.items(
+                lambda: self.positional(query.columns))
+        if self.accept('having'):
+            query.grouped = True
+            query.having = self.condition()
         if self.accept('order'):
             self.expect('by')
-            query.order = self.field()
-            query.descending = self.accept('asc', 'desc') == 'desc'
+            self.alias_first = True
+            query.order = self.items(lambda: self.order(query.columns))
         if self.accept('limit'):
             query.limit = self.integer()
             if self.accept('offset'):
                 query.offset = self.integer()
         return query
+
+    def items(self, parse_item):
+        """One or more items separated by commas."""
+        items = [parse_item()]
+        while self.accept(','):
+            items.append(parse_item())
+        return items
+
+    def where(self):
+        """Optional WHERE condition."""
+        if not self.accept('where'):
+            return None
+        node = self.condition()
+        if any(find(node, 'aggregate')):
+            raise QueryError('WHERE cannot use functions such as COUNT or '
+                             'MAX; use HAVING')
+        return node
+
+    def column(self):
+        """Column of the result; an asterisk is two."""
+        if self.accept('*'):
+            return [Column(name, Node('field', name))
+                    for name in ('key', 'value')]
+        start = self.index
+        node = self.expression()
+        label = (node.name if node.kind == 'field'
+                 else self.source(start, self.index))
+        if node == Node('aggregate', 'count', value=False):
+            label = 'count'
+        if self.accept('as'):
+            label = self.alias()
+            self.aliases[label] = node
+        return [Column(label, node)]
+
+    def source(self, start, end):
+        """Text of some tokens, without comments or line breaks."""
+        text, position = '', self.tokens[start].position
+        for token in self.tokens[start:end]:
+            text += ' ' * (token.position > position) + token.text
+            position = token.position + len(token.text)
+        return text
+
+    def alias(self):
+        """Name given with AS."""
+        token = self.token
+        if token.kind == 'keyword':
+            raise QueryError(f'Put the name "{token.text}" in double quotes')
+        if not isinstance(token.value, str) or token.kind == 'op':
+            self.fail('expected a name after AS')
+        if token.value in self.aliases:
+            raise QueryError(f'The name "{token.value}" is used twice')
+        self.index += 1
+        return token.value
+
+    def positional(self, columns):
+        """Expression, or number of a column of the result."""
+        node = self.expression()
+        if node.kind != 'literal':
+            return node
+        if not (type(node.value) is int
+                and 1 <= node.value <= len(columns)):
+            raise QueryError('GROUP BY and ORDER BY need a field, a name '
+                             'given with AS or the number of a column; '
+                             'names with spaces go in double quotes')
+        return columns[node.value - 1].node
+
+    def order(self, columns):
+        """Sort criterion."""
+        order = Order(self.positional(columns))
+        order.descending = self.accept('asc', 'desc') == 'desc'
+        if self.accept_word('nulls'):
+            order.nulls_first = self.accept_word('first')
+            if not order.nulls_first and not self.accept_word('last'):
+                self.fail('expected FIRST or LAST')
+        return order
+
+    def accept_word(self, word):
+        """Consume a word that is only special here."""
+        token = self.token
+        found = token.kind == 'name' and token.value.lower() == word
+        self.index += found
+        return found
+
+    @staticmethod
+    def resolve_groups(query):
+        """Find the aggregates and refer the rest of the query to them."""
+        if any(any(find(node, 'aggregate')) for node in query.group):
+            raise QueryError('GROUP BY cannot use functions such as COUNT '
+                             'or MAX')
+        nodes = [item.node for item in query.columns + query.order]
+        nodes += [query.having] if query.having else []
+        query.aggregates = list(dict.fromkeys(
+            found for node in nodes for found in find(node, 'aggregate')))
+        if not (query.grouped or query.group or query.aggregates):
+            return
+        query.grouped = True
+        slots = query.group + query.aggregates
+        for item in query.columns + query.order:
+            item.node = bind(item.node, slots)
+        if query.having:
+            query.having = bind(query.having, slots)
 
     def table(self):
         """Table name; ``None`` is the main one."""
@@ -248,19 +398,10 @@ class Parser:
         if token.kind == 'name' and token.value == MAIN_LABEL:
             return None
         if token.kind == 'keyword':
-            raise QueryError(f'Put the table "{token.value}" in double '
-                             'quotes')
-        return token.value
-
-    def field(self):
-        """Field name."""
-        token = self.token
-        if token.kind not in ('name', 'quoted'):
-            self.fail('expected a field')
-        if (token.value not in ('key', 'value', 'size')
-                and not token.value.startswith('value.')):
-            self.fail('fields are key, value, size or value.path')
-        self.index += 1
+            if token.value in RESERVED:
+                raise QueryError(f'Put the table "{token.value}" in double '
+                                 'quotes')
+            return token.text
         return token.value
 
     def integer(self):
@@ -271,90 +412,236 @@ class Parser:
         self.index += 1
         return token.value
 
-    def literal(self):
-        """Constant value."""
+    # -- Expressions -------------------------------------------------------
+
+    def operation(self, operators, operand):
+        """Operands joined by operators of the same precedence."""
+        node = operand()
+        while operator := self.accept(*operators):
+            node = Node('call', operator, (node, operand()))
+        return node
+
+    def expression(self):
+        """Any expression: joined texts, sums, products, in that order."""
+        return self.operation(('||',), self.sum)
+
+    def sum(self):
+        """Additions and subtractions."""
+        return self.operation(('+', '-'), self.product)
+
+    def product(self):
+        """Multiplications, divisions and remainders."""
+        return self.operation(('*', '/', '%'), self.operand)
+
+    def operand(self):
+        """Literal, field, function, CASE or parentheses."""
         token = self.token
+        if self.accept('-'):
+            node = self.operand()
+            if node.kind == 'literal' and type(node.value) in (int, float):
+                return literal(-node.value)
+            return Node('call', '-', (literal(0), node))
+        if self.accept('('):
+            node = self.expression()
+            self.expect(')')
+            return node
+        if self.accept('case'):
+            return self.case()
         if token.kind in ('string', 'number'):
             self.index += 1
-            return token.value
+            return literal(token.value)
         word = self.accept('true', 'false', 'null')
-        if word is None:
-            self.fail('expected a value; text goes in single '
-                      'quotes')
-        return {'true': True, 'false': False, 'null': None}[word]
+        if word:
+            return literal({'true': True, 'false': False,
+                            'null': None}[word])
+        if token.kind not in ('name', 'quoted'):
+            self.fail('expected a field or a value')
+        if token.kind == 'name' and self.tokens[self.index + 1].text == '(':
+            return self.function()
+        return self.name()
+
+    def name(self):
+        """Field, or name given with AS."""
+        token = self.token
+        is_field = (token.value in ('key', 'value', 'size')
+                    or token.value.startswith('value.'))
+        node = None
+        if self.alias_first or not is_field:
+            node = self.aliases.get(token.value) or next(
+                (node for name, node in self.aliases.items()
+                 if name.lower() == token.value.lower() and not is_field),
+                None)
+        if node is None:
+            if not is_field:
+                self.fail('fields are key, value, size or value.path, and '
+                          'text goes in single quotes')
+            node = Node('field', token.value)
+        self.index += 1
+        return node
+
+    def function(self):
+        """Function call."""
+        name = self.token.value.lower()
+        if name not in (*FUNCTIONS, *AGGREGATES, 'cast', 'now'):
+            self.fail('unknown function')
+        self.index += 2
+        if name == 'cast':
+            return self.cast()
+        if name in AGGREGATES:
+            return self.aggregate(name)
+        arguments = []
+        if not self.accept(')'):
+            arguments = self.items(self.expression)
+            self.expect(')')
+        if name == 'now':
+            least, most = 0, 0
+        else:
+            least, most, _ = FUNCTIONS[name]
+        if len(arguments) < least or (most is not None
+                                      and len(arguments) > most):
+            raise QueryError(f'Wrong number of arguments in {name.upper()}')
+        if name == 'now':
+            # Fixed here, so that every row sees the same time.
+            return literal(int(time.time()))
+        return Node('call', name, tuple(arguments))
+
+    def cast(self):
+        """Type conversion."""
+        node = self.expression()
+        self.expect('as')
+        name = str(self.token.value).lower()
+        if self.token.kind != 'name' or name not in CASTS:
+            self.fail('types are INTEGER, REAL and TEXT')
+        self.index += 1
+        self.expect(')')
+        return Node('call', f'cast {name}', (node,))
+
+    def aggregate(self, name):
+        """Function that summarizes several rows."""
+        if name == 'count' and self.accept('*'):
+            self.expect(')')
+            return Node('aggregate', name, value=False)
+        distinct = self.accept('distinct') is not None
+        arguments = [self.expression()]
+        if any(find(arguments[0], 'aggregate')):
+            raise QueryError(f'{name.upper()} cannot contain another '
+                             'function of its kind')
+        if name == 'group_concat' and self.accept(','):
+            arguments.append(literal(self.text()))
+        self.expect(')')
+        return Node('aggregate', name, tuple(arguments), distinct)
+
+    def case(self):
+        """Conditions and results; an odd number of nodes ends in ELSE."""
+        branches = []
+        while self.accept('when'):
+            branches.append(self.condition())
+            self.expect('then')
+            branches.append(self.expression())
+        if not branches:
+            self.fail('expected WHEN')
+        if self.accept('else'):
+            branches.append(self.expression())
+        self.expect('end')
+        return Node('case', arguments=tuple(branches))
 
     def text(self):
         """Text literal."""
-        value = self.literal()
-        if not isinstance(value, str):
-            raise QueryError('That operator needs a text')
-        return value
+        token = self.token
+        if token.kind != 'string' or not isinstance(token.value, str):
+            raise QueryError('That operator needs a text in single quotes')
+        self.index += 1
+        return token.value
+
+    # -- Conditions --------------------------------------------------------
 
     def condition(self):
         """Conditions joined with OR."""
         operands = [self.conjunction()]
         while self.accept('or'):
             operands.append(self.conjunction())
-        return operands[0] if len(operands) == 1 else Condition(
-            'or', operands)
+        return operands[0] if len(operands) == 1 else Node(
+            'or', arguments=tuple(operands))
 
     def conjunction(self):
         """Conditions joined with AND."""
         operands = [self.factor()]
         while self.accept('and'):
             operands.append(self.factor())
-        return operands[0] if len(operands) == 1 else Condition(
-            'and', operands)
+        return operands[0] if len(operands) == 1 else Node(
+            'and', arguments=tuple(operands))
 
     def factor(self):
         """Negation, parentheses or simple condition."""
         if self.accept('not'):
-            return Condition('not', [self.factor()])
-        if self.accept('('):
+            return Node('not', arguments=(self.factor(),))
+        if self.encloses_condition():
+            self.expect('(')
             inner = self.condition()
             self.expect(')')
             return inner
         return self.predicate()
 
+    def encloses_condition(self):
+        """Tell the parentheses of a condition from those of an expression.
+
+        After the latter there is always an operator.
+        """
+        depth = 0
+        for index in range(self.index, len(self.tokens)):
+            token = self.tokens[index]
+            if token.kind == 'op':
+                depth += (token.value == '(') - (token.value == ')')
+            if not depth:
+                break
+        if index == self.index:
+            return False
+        after = self.tokens[min(index + 1, len(self.tokens) - 1)]
+        if after.kind == 'op':
+            return after.value in (')', ',')
+        return after.kind != 'keyword' or after.value not in (
+            'is', 'not', 'in', 'between', 'like', 'ilike', 'matches',
+            'prefix', 'contains')
+
     def predicate(self):
-        """Simple condition on a field."""
-        name = self.field()
+        """Simple condition on an expression."""
+        subject = self.expression()
         if self.accept('is'):
             negated = self.accept('not')
             self.expect('null')
-            node = Condition('null', name=name)
-            return Condition('not', [node]) if negated else node
+            node = Node('null', arguments=(subject,))
+            return Node('not', arguments=(node,)) if negated else node
         if self.accept('not'):
-            return Condition('not', [self.operation(name)])
-        return self.operation(name)
+            return Node('not', arguments=(self.comparison(subject),))
+        return self.comparison(subject)
 
-    def operation(self, name):
+    def comparison(self, subject):
         """Operator and arguments of a simple condition."""
         operator = self.accept(*COMPARISONS)
         if operator:
-            return Condition(operator, name=name, argument=self.literal())
+            other = self.expression()
+            if subject.kind == 'literal' and other.kind != 'literal':
+                return Node(SWAPPED[operator], arguments=(other, subject))
+            return Node(operator, arguments=(subject, other))
         if self.accept('between'):
-            lower = self.literal()
+            lower = Node('>=', arguments=(subject, self.expression()))
             self.expect('and')
-            return Condition('and', [
-                Condition('>=', name=name, argument=lower),
-                Condition('<=', name=name, argument=self.literal())])
+            return Node('and', arguments=(
+                lower, Node('<=', arguments=(subject, self.expression()))))
         if self.accept('in'):
             self.expect('(')
-            values = [self.literal()]
-            while self.accept(','):
-                values.append(self.literal())
+            values = self.items(self.expression)
             self.expect(')')
-            return Condition('or', [Condition('=', name=name, argument=value)
-                                    for value in values])
+            return Node('or', arguments=tuple(
+                Node('=', arguments=(subject, value)) for value in values))
         operator = self.accept('like', 'ilike', 'matches')
         if operator:
             pattern = self.text()
-            return Condition('regex', name=name, argument=compile_pattern(
-                operator, pattern), operands=[operator, pattern])
+            return Node('regex', operator, (subject, literal(pattern)),
+                        compile_pattern(operator, pattern))
         operator = self.accept('prefix', 'contains')
         if operator:
-            return Condition(operator, name=name, argument=self.text())
+            return Node(operator, arguments=(subject, literal(self.text())))
         return self.fail('expected an operator')
 
 
@@ -416,65 +703,6 @@ class Row:
         return {'key': self.raw_key, 'value': self.raw_value}.get(name)
 
 
-def is_number(value):
-    """Number, excluding booleans."""
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
-
-
-def compare(operator, value, literal):
-    """Compare without mixing types; numbers stored as text are allowed."""
-    if value is MISSING:
-        return False
-    if is_number(literal) and isinstance(value, str):
-        try:
-            value = float(value)
-        except ValueError:
-            return operator == '!='
-    comparable = ((is_number(value) and is_number(literal))
-                  or type(value) is type(literal))
-    if not comparable:
-        return operator == '!='
-    try:
-        return COMPARISONS[operator](value, literal)
-    except TypeError:
-        return False
-
-
-def as_text(value):
-    """Text searched by PREFIX, CONTAINS, LIKE and MATCHES."""
-    if isinstance(value, str):
-        return value
-    if value is MISSING or value is None or isinstance(value, bytes):
-        return None
-    return json.dumps(value, ensure_ascii=False)
-
-
-def evaluate(node, row):
-    """Evaluate a condition on a record."""
-    kind = node.kind
-    if kind == 'and':
-        return all(evaluate(operand, row) for operand in node.operands)
-    if kind == 'or':
-        return any(evaluate(operand, row) for operand in node.operands)
-    if kind == 'not':
-        return not evaluate(node.operands[0], row)
-    if kind in COMPARISONS:
-        if isinstance(node.argument, bytes):
-            return compare(kind, row.raw(node.name), node.argument)
-        return compare(kind, row.get(node.name), node.argument)
-    value = row.get(node.name)
-    if kind == 'null':
-        return value is MISSING or value is None
-    text = as_text(value)
-    if text is None:
-        return False
-    if kind == 'prefix':
-        return text.startswith(node.argument)
-    if kind == 'contains':
-        return node.argument in text
-    return node.argument.search(text) is not None
-
-
 def encode_bound(literal, codec, flags):
     """Key bytes of a literal, or ``None`` if it cannot bound the scan."""
     if flags['reverse_key']:
@@ -502,24 +730,26 @@ def key_range(node, codec, flags):
     limits = KeyRange()
     if node is None:
         return limits
-    for item in node.operands if node.kind == 'and' else [node]:
+    for item in node.arguments if node.kind == 'and' else [node]:
         if item.kind == 'and':
             inner = key_range(item, codec, flags)
             merge_range(limits, inner, flags)
             continue
-        if item.name != 'key':
+        if (len(item.arguments) != 2
+                or item.arguments[0] != Node('field', 'key')
+                or item.arguments[1].kind != 'literal'):
             continue
-        inner = KeyRange()
+        inner, argument = KeyRange(), item.arguments[1].value
         if item.kind in ('=', '<', '<=', '>', '>='):
-            bound = encode_bound(item.argument, codec, flags)
+            bound = encode_bound(argument, codec, flags)
             if item.kind in ('=', '>', '>='):
                 inner.lower = bound
             if item.kind in ('=', '<', '<='):
                 inner.upper = bound
         elif item.kind == 'prefix':
-            inner.prefix = encode_bound(item.argument, codec, flags) or b''
-        elif item.kind == 'regex' and item.operands[0] == 'like':
-            start = re.split('[%_]', item.operands[1])[0]
+            inner.prefix = encode_bound(argument, codec, flags) or b''
+        elif item.kind == 'regex' and item.name == 'like':
+            start = re.split('[%_]', argument)[0]
             inner.prefix = encode_bound(start, codec, flags) or b''
         merge_range(limits, inner, flags)
     return limits
@@ -584,38 +814,62 @@ def scan(env, txn, query, codecs, stats, cancel=None):
             found = cursor.next()
 
 
-def sort_key(value):
-    """Sort values of different types without errors."""
-    if value is MISSING or value is None:
-        return (0, 0)
-    if is_number(value):
-        return (1, value)
-    if isinstance(value, str):
-        return (2, value)
-    if isinstance(value, bytes):
-        return (3, value)
-    return (4, json.dumps(value, ensure_ascii=False))
+class Descending:
+    """Sort key that reverses the order."""
+
+    __slots__ = ('key',)
+
+    def __init__(self, key):
+        self.key = key
+
+    def __eq__(self, other):
+        return self.key == other.key
+
+    def __lt__(self, other):
+        return other.key < self.key
+
+
+def order_values(order, row):
+    """Sort key of a row for ORDER BY."""
+    keys = []
+    for item in order:
+        key = sort_key(compute(item.node, row))
+        if item.nulls_first is not None:
+            keys.append((key[0] == 0) != item.nulls_first)
+        keys.append(Descending(key) if item.descending else key)
+    return keys
+
+
+def distinct_rows(rows, columns):
+    """Yield the rows whose columns have not appeared before."""
+    seen = set()
+    for row in rows:
+        key = tuple(sort_key(compute(column.node, row))
+                    for column in columns)
+        if key not in seen:
+            seen.add(key)
+            yield row
 
 
 def execute(manager, query, codecs=('auto', 'auto'), cancel=None,
             default_limit=DEFAULT_QUERY_LIMIT):
-    """Run a SELECT or a COUNT over a snapshot of the database."""
+    """Run a SELECT over a snapshot of the database."""
     if query.action == 'delete':
         raise QueryError('Use execute_delete to delete')
-    result = Result(query.fields, [])
-    with manager.read() as txn:
-        rows = scan(manager.env, txn, query, codecs, result, cancel)
-        if query.action == 'count':
-            result.columns = ['count']
-            result.rows = [[sum(1 for _ in rows)]]
-            return result
+    result = Result([column.label for column in query.columns], [])
+    with manager.read() as txn, closing(scan(
+            manager.env, txn, query, codecs, result, cancel)) as rows:
+        if query.grouped:
+            rows = group_rows(rows, query.group, query.aggregates,
+                              query.having)
+        if query.distinct:
+            rows = distinct_rows(rows, query.columns)
         limit = default_limit if query.limit is None else query.limit
         # One extra row tells whether the default limit truncates.
         wanted = query.offset + limit + (query.limit is None)
         if query.order:
-            pick = heapq.nlargest if query.descending else heapq.nsmallest
-            selected = pick(wanted, rows,
-                            key=lambda row: sort_key(row.get(query.order)))
+            selected = heapq.nsmallest(
+                wanted, rows, key=lambda row: order_values(query.order, row))
         else:
             selected = []
             while len(selected) < wanted:
@@ -623,11 +877,10 @@ def execute(manager, query, codecs=('auto', 'auto'), cancel=None,
                 if row is None:
                     break
                 selected.append(row)
-        rows.close()
         result.truncated = (query.limit is None
                             and len(selected) == wanted)
         for row in selected[query.offset:query.offset + limit]:
-            values = [row.get(name) for name in query.fields]
+            values = [compute(column.node, row) for column in query.columns]
             result.rows.append([None if value is MISSING else value
                                 for value in values])
     return result
