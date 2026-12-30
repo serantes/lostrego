@@ -51,6 +51,8 @@ def window_fixture(tmp_path, monkeypatch):
                         lambda *args: messages.append(args[2]))
     monkeypatch.setattr(QMessageBox, 'information',
                         lambda *args: messages.append(args[2]))
+    monkeypatch.setattr(QMessageBox, 'warning',
+                        lambda *args: messages.append(args[2]))
     monkeypatch.setattr(MainWindow, 'confirm', lambda *_: True)
     window = MainWindow(parse_args(
         ['--page-size', '10', '--refresh-seconds', '1', '--no-readonly']))
@@ -1540,3 +1542,52 @@ def test_import_file(window, tmp_path, monkeypatch):
     path.write_text('')
     messages, _ = load()
     assert messages == ['new.csv has no records']
+
+
+def test_new_formats_in_the_form():
+    """Values are edited as text and saved in their format."""
+    app = QApplication.instance() or QApplication([])
+    flags = dict.fromkeys(core.TABLE_FLAGS, False)
+    raw = core.encode('{"a": 1}', 'msgpack')
+    dialog = RecordDialog(('unix32-be', 'msgpack'), flags, (b'\0' * 4, raw))
+    assert dialog.key_edit.text() == '1970-01-01 00:00:00'
+    assert dialog.text('value') == '{"a": 1}'
+    combo = dialog.combos['value']
+    combo.setCurrentText('json formatted')
+    assert dialog.value_edit.toPlainText() == '{\n  "a": 1\n}'
+    assert dialog.problem() is None and dialog.values() == (b'\0' * 4, raw)
+    combo.setCurrentText('msgpack')
+    dialog.value_edit.setPlainText('{"a": 2}')
+    combo.setCurrentText('zlib')
+    dialog.key_edit.setText('1970-01-01 00:00:07')
+    assert dialog.problem() is None
+    key, value = dialog.values()
+    assert key == b'\0\0\0\7' and core.decode(value, 'zlib') == {'a': 2}
+    dialog.key_edit.setText('yesterday')
+    assert 'not valid as unix32-be' in dialog.problem()
+    # It has bytes, so editing it as JSON would change them.
+    dialog = RecordDialog(('auto', 'msgpack'), flags,
+                          (b'k', b'\xc4\x01\xff'))
+    assert dialog.combos['value'].currentText() == 'hex'
+    assert dialog.values() == (b'k', b'\xc4\x01\xff')
+    assert app is not None
+
+
+def test_prefix_with_new_formats(window):
+    """The prefix of a UUID is hexadecimal; dates have none."""
+    app = QApplication.instance()
+    raw = bytes.fromhex('f81d4fae7dec11d0a76500a0c91e6bf6')
+    window.manager.save_record('people', raw, b'x')
+    window.key_codec.setCurrentText('uuid')
+    window.filter.setText('f81d4fae-7')
+    window.apply_filter()  # Half a byte.
+    assert len(window.messages) == 1
+    window.filter.setText('f81d4fae-7dec')
+    window.apply_filter()
+    settle(app, window)
+    assert [row[0] for row in window.data_model.rows] == [
+        'f81d4fae-7dec-11d0-a765-00a0c91e6bf6']
+    window.key_codec.setCurrentText('unix64-be')
+    window.filter.setText('2026')
+    window.apply_filter()
+    assert 'does not apply' in window.messages[-1]

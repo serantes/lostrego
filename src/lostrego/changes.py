@@ -20,7 +20,24 @@ from .core import (
     open_table,
     table_flags,
 )
-from .expressions import MISSING, QueryError, compute, number, text
+from .expressions import (
+    MISSING,
+    QueryError,
+    compute,
+    is_number,
+    number,
+    text,
+)
+from .formats import (
+    COMPRESSIONS,
+    DOCUMENT_CODECS,
+    FLOAT_CODECS,
+    SIGNED_CODECS,
+    TIME_CODECS,
+    pack,
+    read_msgpack,
+    write_seconds,
+)
 from .query import Result, make_plan, scan
 
 MAX_SHOWN = 60
@@ -73,17 +90,23 @@ def to_bytes(value, codec, target):
     try:
         if codec == 'json':
             return json.dumps(value, ensure_ascii=False).encode('utf-8')
+        if codec == 'msgpack':
+            return pack(value)
         if value is None:
             raise QueryError(f'{target} cannot be null')
-        if codec in INT_CODECS:
+        if codec in INT_CODECS or codec in SIGNED_CODECS:
             integer = number(value)
             if integer != int(integer):
                 raise ValueError('Not an integer')
             return encode(str(int(integer)), codec)
-        if codec == 'hex':
+        if codec in FLOAT_CODECS:
+            return encode(repr(float(number(value))), codec)
+        if codec in TIME_CODECS and is_number(value):
+            return write_seconds(codec, value)
+        if codec not in ('auto', 'utf-8'):
             return encode(text(value), codec)
         return text(value).encode('utf-8')
-    except (ValueError, OverflowError) as exc:
+    except (ValueError, OverflowError, RecursionError) as exc:
         raise QueryError(
             f'{target}: {shorten(value)} is not valid as {codec}') from exc
 
@@ -151,6 +174,29 @@ class DocumentWriter:
                 'ensure_ascii': True}).encode('ascii') + ending
 
 
+def update_document(writer, raw, codec, document, changes):
+    """Bytes of the document in a value, after some changes."""
+    if codec == 'msgpack':
+        for path, value in changes:
+            if isinstance(value, bytes):
+                raise QueryError(f'{path}: a document cannot contain bytes')
+        try:
+            document = read_msgpack(raw, strict=True)
+            before = pack(document)
+            for path, value in changes:
+                set_member(document, path, copy.deepcopy(value))
+            after = pack(document)
+        except ValueError as exc:
+            raise QueryError(str(exc)) from exc
+        return raw if before == after else after
+    if codec in COMPRESSIONS:
+        content = COMPRESSIONS[codec].decompress(raw)
+        updated = writer.update(content, document, changes)
+        return (raw if updated == content
+                else COMPRESSIONS[codec].compress(updated))
+    return writer.update(raw, document, changes)
+
+
 # -- UPDATE ----------------------------------------------------------------
 
 def changed_records(env, txn, query, codecs, cancel):
@@ -163,7 +209,9 @@ def changed_records(env, txn, query, codecs, cancel):
         try:
             values = [calculate(node, row, target)
                       for target, node in zip(query.targets, nodes)]
-            if whole:
+            if whole and values[0] is row.cache.get('value', MISSING):
+                new = old  # As is, even if it cannot be written the same.
+            elif whole:
                 codec = value_codec
                 if codec == 'auto' and flags['integerdup']:
                     codec = f'u{len(old) * 8}-{NATIVE_SUFFIX}'
@@ -172,8 +220,8 @@ def changed_records(env, txn, query, codecs, cancel):
                 document = row.get('value')
                 if not isinstance(document, (dict, list)):
                     raise QueryError('the value is not a JSON document')
-                new = writer.update(old, document,
-                                    list(zip(query.targets, values)))
+                new = update_document(writer, old, value_codec, document,
+                                      list(zip(query.targets, values)))
         except QueryError as exc:
             raise QueryError(f'Record {shorten(row.get("key"))}: {exc}. '
                              'Nothing has been changed') from exc
@@ -245,9 +293,11 @@ def execute_insert(manager, query, codecs=('auto', 'auto'), cancel=None):
                 raise QueryError('The key cannot be empty')
             if 'value' in values:
                 value = to_bytes(values['value'], value_codec, 'value')
-            elif value_codec in ('auto', 'json', 'utf-8'):
-                value = DocumentWriter().update(b'{}', {},
-                                                list(values.items()))
+            elif value_codec in ('auto', 'json', 'utf-8', *DOCUMENT_CODECS):
+                empty = (b'{}' if value_codec not in DOCUMENT_CODECS
+                         else encode('{}', value_codec))
+                value = update_document(DocumentWriter(), empty, value_codec,
+                                        {}, list(values.items()))
             else:
                 raise QueryError(f'A JSON document is not valid as '
                                  f'{value_codec}')

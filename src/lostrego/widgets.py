@@ -158,6 +158,7 @@ def make_grid(model, copied=None):
 def make_codec_combo(current='auto', include_auto=True, formatted=False):
     """Codec drop-down."""
     combo = QComboBox()
+    combo.setMaxVisibleItems(40)
     combo.addItems([codec for codec in core.CODECS
                     if include_auto or codec != 'auto'])
     if formatted:

@@ -34,6 +34,8 @@ from pathlib import Path
 
 import lmdb
 
+from .formats import COMPRESSIONS, FORMATS
+
 try:
     import fcntl
 except ImportError:  # Windows
@@ -105,7 +107,7 @@ INT_CODECS = {
     'u32-le': (4, 'little'),
     'u64-le': (8, 'little'),
 }
-CODECS = ('auto', 'utf-8', 'json', 'hex', *INT_CODECS)
+CODECS = ('auto', 'utf-8', 'json', 'hex', *INT_CODECS, *FORMATS)
 NATIVE_SUFFIX = 'le' if sys.byteorder == 'little' else 'be'
 CONTROL_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')
 
@@ -152,6 +154,17 @@ def decode(raw, codec='auto', integer=False):
     if codec in INT_CODECS:
         size, order = INT_CODECS[codec]
         return int.from_bytes(raw, order) if len(raw) == size else raw
+    if codec in FORMATS:
+        try:
+            value = FORMATS[codec].read(raw)
+        except ValueError:
+            return raw
+        if codec in COMPRESSIONS:
+            # Binary contents stay as they are stored: otherwise a query
+            # could write them back without compressing.
+            value = detect(value.encode('utf-8'))[1]
+            return raw if isinstance(value, bytes) else value
+        return value
     try:
         text = raw.decode('utf-8')
         return json.loads(text) if codec == 'json' else text
@@ -168,6 +181,8 @@ def encode(text, codec):
         return text.encode('utf-8')
     if codec == 'hex':
         return bytes.fromhex(text.strip().removeprefix('0x'))
+    if codec in FORMATS:
+        return FORMATS[codec].write(text)
     size, order = INT_CODECS[codec]
     try:
         return int(text).to_bytes(size, order)
@@ -184,6 +199,8 @@ def to_text(raw, codec):
         if len(raw) != size:
             raise ValueError(f'{len(raw)} bytes are not a {codec}')
         return str(int.from_bytes(raw, order))
+    if codec in FORMATS:
+        return FORMATS[codec].to_text(raw)
     return raw.decode('utf-8')
 
 

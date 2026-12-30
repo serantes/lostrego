@@ -1311,15 +1311,18 @@ class MainWindow(QMainWindow):
         if not self.is_open or self.page is None:
             return
         codec = self.key_codec.currentText()
-        if self.filter.text() and (codec in core.INT_CODECS
-                                   or self.page.flags['integerkey']):
+        prefix = self.filter.text()
+        if prefix and (codec not in ('auto', 'utf-8', 'json', 'hex', 'uuid')
+                       or self.page.flags['integerkey']):
             QMessageBox.information(
-                self, 'Filter', 'The prefix does not apply to integer keys. '
-                'Use the Query tab instead, for example: key >= 100')
+                self, 'Filter', 'The prefix does not apply to integer keys, '
+                'nor to those with a binary format. Use the Query tab '
+                'instead, for example: key >= 100')
             return
         try:
-            prefix = core.encode(self.filter.text(),
-                                 'hex' if codec == 'hex' else 'utf-8')
+            if codec == 'uuid':
+                prefix, codec = prefix.replace('-', ''), 'hex'
+            prefix = core.encode(prefix, 'hex' if codec == 'hex' else 'utf-8')
         except ValueError as exc:
             QMessageBox.warning(self, 'Filter', str(exc))
             return

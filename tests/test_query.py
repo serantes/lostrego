@@ -503,7 +503,7 @@ def test_large_values(own_db):
 
 @pytest.mark.parametrize('codec', [
     'auto', 'utf-8', 'hex', 'json', 'u32-be', 'u32-le',
-    f'u64-{core.NATIVE_SUFFIX}'])
+    f'u64-{core.NATIVE_SUFFIX}', f'i64-{core.NATIVE_SUFFIX}', 'f64-be'])
 @pytest.mark.parametrize('table', [
     'texts', 'mixed', 'none', 'several', 'reverse', 'native', 'big',
     '@main'])

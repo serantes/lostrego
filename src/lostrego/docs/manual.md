@@ -232,6 +232,17 @@ recent ones.
 | `hex` | Bytes in hexadecimal |
 | `u32-be`, `u64-be` | Unsigned integer of 4 or 8 bytes, big-endian |
 | `u32-le`, `u64-le` | Unsigned integer of 4 or 8 bytes, little-endian |
+| `i32-be`, `i32-le`, `i64-be`, `i64-le` | Integer with sign, of 4 or 8 bytes |
+| `f32-be`, `f32-le`, `f64-be`, `f64-le` | Floating point number of 4 or 8 bytes |
+| `unix32-be`, `unix32-le`, `unix64-be`, `unix64-le` | Date: seconds since 1970, in 4 or 8 bytes |
+| `unix64-ms-be`, `unix64-ms-le`, `unix64-us-be`, `unix64-us-le` | Date: milliseconds or microseconds since 1970 |
+| `uuid` | UUID of 16 bytes |
+| `msgpack` | MessagePack document |
+| `zlib`, `gzip`, `zstd` | Compressed text or JSON |
+
+The names ending in `-be` are big-endian and those in `-le`, little-endian.
+`zstd` is only there with Python 3.14, or if the `zstandard` package is
+installed.
 
 `auto` works like this:
 
@@ -244,6 +255,17 @@ recent ones.
 4. Otherwise it is text.
 
 Data that does not fit the chosen format is shown as bytes.
+
+- **Dates** are in UTC, such as `2026-01-31 23:59:59`, and queries see them as
+  that text: `key >= '2026-01-31'`. When writing one, the time is optional and
+  an offset, such as `+01:00`, is converted. `UPDATE` and `INSERT` also accept
+  the number of seconds, so `NOW()` works.
+- **MessagePack** is shown as JSON, and typed as JSON in the form. If it holds
+  something that JSON does not have, such as bytes, dates or keys that are not
+  texts, it is shown as text in the table and in queries, but the form uses
+  `hex` and `UPDATE` does not change its fields, so as not to lose data.
+- **Compressed** values are compressed again when saved. Those that are not a
+  text inside, or take more than 64 MiB, are shown as the bytes stored.
 
 ### Adding, editing and deleting
 
@@ -674,7 +696,10 @@ These do not: anything else joined with `OR`, `NOT`, `!=`, `CONTAINS`,
 `ILIKE`, `MATCHES`, or conditions on `value` or `size`. In a *reverse_key*
 table nothing does. With integer keys, numbers narrow the scan if the order of
 the bytes matches that of the numbers: native integers in an *integerkey*
-table, or a big-endian format in a normal one.
+table, or a big-endian format in a normal one. So do dates, written as they are
+shown or only their beginning, and whole UUIDs in lowercase. Negative numbers,
+and dates before 1970, go after the others in the table: a range that includes
+both reads everything, as conditions on floating point keys do.
 
 If an `AND` has one fast condition, the rest are only checked within that
 range, so adding a condition on `key` speeds up any query.

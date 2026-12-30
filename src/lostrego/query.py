@@ -78,6 +78,7 @@ from .expressions import (
     literal,
     sort_key,
 )
+from .formats import FORMATS, ORDERS, SIGNED_CODECS, TIME_CODECS
 
 DEFAULT_QUERY_LIMIT = 1000
 
@@ -758,6 +759,9 @@ def parse(text):
 
 
 # Key that is surely a text for ``auto`` and ``utf-8``, without decoding it.
+# Beginning of a date as it is shown.
+SHOWN_TIME_RE = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}( [0-9]{2}:[0-9]{2}'
+                           r'(:[0-9]{2}(\.[0-9]{1,6})?)?)?')
 TEXT_KEY_RE = re.compile(
     rb'[^\x00-\x08\x0b\x0c\x0e-\x1f\x80-\xff\[{]'
     rb'[^\x00-\x08\x0b\x0c\x0e-\x1f\x80-\xff]*')
@@ -810,6 +814,11 @@ class Row:
         return bytes(self.raw_value) if name == 'value' else None
 
 
+def byte_order(codec, flags):
+    """Tell whether the table sorts the numbers of a format as such."""
+    return codec.endswith(NATIVE_SUFFIX if flags['integerkey'] else 'be')
+
+
 def encode_bound(literal, codec, flags):
     """Key bytes of a literal, or ``None`` if it cannot bound the scan."""
     if flags['reverse_key']:
@@ -820,16 +829,67 @@ def encode_bound(literal, codec, flags):
         if isinstance(literal, str):
             if codec in ('auto', 'utf-8') and not flags['integerkey']:
                 return literal.encode('utf-8')
+            # Texts are compared as such, so only those written as they are
+            # shown are in the same order as the bytes.
+            if codec == 'uuid' and not flags['integerkey']:
+                raw = encode(literal, codec)
+                return raw if decode(raw, codec) == literal else None
+            if (codec in TIME_CODECS and byte_order(codec, flags)
+                    and SHOWN_TIME_RE.fullmatch(literal)):
+                return encode(literal, codec)
             return None
         if (isinstance(literal, int) and not isinstance(literal, bool)
-                and codec in INT_CODECS):
+                and (codec in INT_CODECS or codec in SIGNED_CODECS)):
             # Only valid if byte order matches numeric order.
-            ordered = (codec.endswith(NATIVE_SUFFIX) if flags['integerkey']
-                       else codec.endswith('be'))
-            return encode(str(literal), codec) if ordered else None
+            return (encode(str(literal), codec) if byte_order(codec, flags)
+                    else None)
     except ValueError:
         pass
     return None
+
+
+def is_signed(literal, codec):
+    """Tell whether a literal is compared with numbers that have a sign."""
+    return not isinstance(literal, bytes) and (
+        codec in SIGNED_CODECS or codec in TIME_CODECS)
+
+
+def signed_range(node, codec, flags):
+    """Key bounds for the formats with sign, dates among them.
+
+    The table puts the negative numbers after the others, so there is only a
+    range if the conditions exclude one of the two groups.
+    """
+    lower = upper = None
+    pending = [node] if node else []
+    while pending:
+        item = pending.pop()
+        if item.kind == 'and':
+            pending += item.arguments
+        if (item.kind not in ('<', '<=', '>', '>=')
+                or item.arguments[0] != Node('field', 'key')
+                or item.arguments[1].kind != 'literal'
+                or not is_signed(item.arguments[1].value, codec)):
+            continue
+        raw = encode_bound(item.arguments[1].value, codec, flags)
+        if raw is None:
+            continue
+        order = ORDERS[codec[-2:]]
+        bound, size = int.from_bytes(raw, order, signed=True), len(raw)
+        if item.kind[0] == '>':
+            lower = bound if lower is None else max(lower, bound)
+        else:
+            if item.kind == '<':  # So that "< 0" only has negatives.
+                bound = max(bound - 1, -2 ** (size * 8 - 1))
+            upper = bound if upper is None else min(upper, bound)
+    if lower is not None and lower >= 0:
+        upper = 2 ** (size * 8 - 1) - 1 if upper is None else upper
+    elif upper is not None and upper < 0:
+        lower = -2 ** (size * 8 - 1) if lower is None else lower
+    else:
+        return KeyRange()
+    return KeyRange(*(bound.to_bytes(size, order, signed=True)
+                      for bound in (lower, upper)))
 
 
 def key_range(node, codec, flags):
@@ -848,11 +908,14 @@ def key_range(node, codec, flags):
             continue
         inner, argument = KeyRange(), item.arguments[1].value
         if item.kind in ('=', '<', '<=', '>', '>='):
-            bound = encode_bound(argument, codec, flags)
+            bound = (None if item.kind != '=' and is_signed(argument, codec)
+                     else encode_bound(argument, codec, flags))
             if item.kind in ('=', '>', '>='):
                 inner.lower = bound
             if item.kind in ('=', '<', '<='):
                 inner.upper = bound
+        elif isinstance(argument, str) and codec in FORMATS:
+            pass  # The beginning of the text is not that of the bytes.
         elif item.kind == 'prefix':
             inner.prefix = encode_bound(argument, codec, flags) or b''
         elif item.kind == 'regex' and item.name == 'like':
@@ -988,6 +1051,7 @@ def make_plan(env, txn, query, codecs):
             size = len(cursor.key()) if cursor.first() else 8
         key_codec = f'u{size * 8}-{NATIVE_SUFFIX}'
     limits = key_range(query.where, key_codec, flags)
+    merge_range(limits, signed_range(query.where, key_codec, flags), flags)
     points = query.where and key_points(query.where, key_codec, flags)
     return Plan(database, flags, (key_codec, value_codec), limits,
                 points and sorted(points,

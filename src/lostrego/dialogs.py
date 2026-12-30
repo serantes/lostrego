@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 from . import core, importing
 from .changes import shorten
 from .constants import MIB
+from .formats import DOCUMENT_CODECS
 from .widgets import JSON_FORMATTED, TextEdit, make_button, make_codec_combo
 
 MAX_LINE_CHARS = 80  # Longer texts get a multi-line field.
@@ -300,6 +301,8 @@ class RecordDialog(FormDialog):
             # When only viewing, the text always comes from the record.
             raw = (self.record[part == 'value'] if self.readonly
                    else self.encoded(part))
+            if formatted and self.current[part] in DOCUMENT_CODECS:
+                raw = core.to_text(raw, self.current[part]).encode('utf-8')
             self.set_text(part, core.format_json(raw) if formatted
                           else core.to_text(raw, codec))
         except ValueError:

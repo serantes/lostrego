@@ -30,6 +30,9 @@
   keys, and `COUNT(*)` without `WHERE` reads no records.
 - `ORDER BY key` with `LIMIT` only reads the records it needs, and queries do
   not copy the large values they do not use.
+- New formats for keys and values: integers with sign, floating point numbers,
+  Unix dates, UUID, MessagePack, and text or JSON compressed with zlib, gzip or
+  Zstandard.
 - *Import…*, in the *Actions* of a table, adds the records of a CSV or JSON
   file.
 - `UPDATE` changes values, or fields inside JSON ones, after showing how many
