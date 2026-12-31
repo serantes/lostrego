@@ -230,6 +230,11 @@ one, up to the whole table if there are few matches; adding a key prefix
 narrows the search. Changing or clearing a filter interrupts a search in
 progress.
 
+If it takes more than a second, the status bar shows a *Cancel* button, also
+when moving through the pages. Cancelling leaves the records that were shown.
+What you typed stays in the filter: press Enter to search again. The automatic
+refresh does not show the button; clear the filter to interrupt it.
+
 ### Formats
 
 LMDB stores bytes and knows nothing about types. The *Key* and *Value* lists

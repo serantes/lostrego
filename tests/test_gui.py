@@ -2110,3 +2110,80 @@ def test_record_dialog_keeps_line_endings():
     dialog.value_edit.setPlainText('a\nb')
     assert dialog.values()[1] == b'a\nb'
     assert app is not None
+
+
+def test_cancel_filter(window, monkeypatch):
+    """Stopping a slow filter goes back to the records shown."""
+    app = QApplication.instance()
+    monkeypatch.setattr(main_window, 'SLOW_JOB_SECONDS', 0.05)
+    read, slow, started = window.manager.page, [], threading.Event()
+
+    def page(*args, cancel=None, **options):
+        if slow:
+            started.set()
+            assert cancel.wait(10)
+        return read(*args, cancel=cancel, **options)
+
+    monkeypatch.setattr(window.manager, 'page', page)
+
+    def keys():
+        return [key for key, _ in window.page.records]
+
+    def stop():
+        assert started.wait(10)
+        time.sleep(0.1)
+        window.update_progress()
+        assert window.stop_button.isVisible()
+        window.stop_button.click()
+        slow.clear()
+        settle(app, window)
+        started.clear()
+        assert not window.stop_button.isVisible()
+        assert 'Cancelled' in window.change_label.text()
+        assert not window.page_loading and window.add_button.isEnabled()
+
+    window.next_page()
+    settle(app, window)
+    second, state = keys(), (window.positions, window.page_filter)
+    assert second[0] == b'p:010'
+    slow.append(True)
+    window.value_filter.setText('Ana 2')
+    window.apply_filter()
+    stop()
+    assert keys() == second and state == (window.positions,
+                                          window.page_filter)
+    # Enter looks for it again.
+    assert window.value_filter.text() == 'Ana 2'
+    window.apply_filter()
+    settle(app, window)
+    assert len(keys()) == 6 and window.change_label.text() == ''
+    # With another format, the same records are shown with it.
+    slow.append(True)
+    window.value_codec.setCurrentText('hex')
+    stop()
+    assert len(keys()) == 6 and window.page_filter[1] == ('Ana 2', 'auto')
+    assert window.data_model.rows[0][1].startswith('7b')
+    # A page that arrives just when it is being stopped is shown.
+    window.value_codec.setCurrentText('auto')
+    settle(app, window)
+    window.value_filter.setText('Ana 1')
+    window.apply_filter()
+    while not window.worker.jobs.empty():
+        time.sleep(0.01)
+    time.sleep(0.2)
+    window.stop_job()
+    settle(app, window)
+    assert not window.page_loading
+    # The records of a table are never left under the name of another one.
+    slow.append(True)
+    window.select_table(None)
+    assert started.wait(10)
+    time.sleep(0.1)
+    window.update_progress()
+    assert not window.stop_button.isVisible()
+    window.stop_job()
+    assert not window.page_cancel.is_set()
+    slow.clear()
+    window.page_cancel.set()  # Only to release the test.
+    settle(app, window)
+    assert not window.messages

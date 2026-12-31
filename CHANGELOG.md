@@ -58,7 +58,8 @@
 - The size of the window and of its panels is remembered.
 - The records and the results of queries have a context menu to copy keys,
   values and rows, also as JSON. Ctrl+C with several rows copies them all.
-- Backups, dumps and checks can be cancelled, with a button in the status bar.
+- Backups, dumps, checks and slow filters can be cancelled, with a button in
+  the status bar.
 - The window stays responsive while a page with large values, or the result of
   a query, is prepared.
 - Fixed: the record form changed non-breaking spaces and the U+2028 and U+2029

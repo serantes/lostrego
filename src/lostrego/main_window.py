@@ -201,6 +201,7 @@ class MainWindow(QMainWindow):
         self.arrival = None  # What :meth:`arrive` has to do.
         self.page_cancel = threading.Event()
         self.page_loading = False
+        self.shown = None  # What the page shown was asked with.
         self.codecs = {}
         self.manual = None
         self.members = {}  # Names in the JSON of each table, to suggest.
@@ -1056,7 +1057,7 @@ class MainWindow(QMainWindow):
         self.db_path, self.tables, self.table = '', {}, None
         self.remember_last()
         self.page, self.positions = None, [None]
-        self.page_loading = False
+        self.page_loading, self.shown = False, None
         self.page_filter, self.codecs = (b'', None), {}
         for page in self.query_pages:
             page.clear_result()
@@ -1305,6 +1306,10 @@ class MainWindow(QMainWindow):
         self.page_cancel.set()
         cancel = self.page_cancel = threading.Event()
         self.page_loading = True
+        # Stopping it goes back to the page shown, which has to be of the same
+        # table. An automatic refresh is not announced.
+        can_stop = not (quiet or page or self.page is None
+                        or self.shown is None or self.shown[0] != self.table)
 
         def work():
             # The transaction is already closed while formatting.
@@ -1313,7 +1318,7 @@ class MainWindow(QMainWindow):
             return current, format_page(current, codecs, cancel)
 
         def done(result):
-            if cancel.is_set():
+            if cancel is not self.page_cancel:
                 return  # Another request has replaced this one.
             self.page_loading = False
             if request == (self.table, self.positions[-1],
@@ -1322,15 +1327,30 @@ class MainWindow(QMainWindow):
                     # After a jump, now it is known where the page starts.
                     self.positions = [result[0].start]
                 self.show_page(*result)
+                self.shown = (self.table, self.positions, self.page_filter,
+                              codecs)
                 self.arrive()
 
+        def failed(error):
+            if isinstance(error, core.CancelledError):
+                if can_stop and cancel is self.page_cancel:
+                    self.page_stopped()
+                return True
+            return self.page_failed(error)
+
         self.submit('Format records' if page else 'Read records', work, done,
-                    self.page_failed, quiet)
+                    failed, quiet, cancel=cancel if can_stop else None)
+
+    def page_stopped(self):
+        """The user has stopped the reading: go back to the page shown."""
+        self.page_loading, self.arrival = False, None
+        _, self.positions, self.page_filter, codecs = self.shown
+        self.change_label.setText('Cancelled: showing the previous records')
+        if codecs != self.current_codecs():
+            self.load_page(page=self.page)
 
     def page_failed(self, error):
         """If another application dropped the table, refresh the list."""
-        if isinstance(error, core.CancelledError):
-            return True
         self.page_loading = False
         if isinstance(error, core.ManagerError):
             self.write_log(str(error))
