@@ -63,6 +63,7 @@
   a query, is prepared.
 - Fixed: the record form changed non-breaking spaces and the U+2028 and U+2029
   separators, even if the value was not touched.
+- Fixed: editing a text with `\r\n` line endings changed them all to `\n`.
 - Fixed: a failed export destroyed the existing file, and exporting to JSON
   lost the columns with a repeated name, which now get a number.
 - Fixed: a JSON value nested too deeply left the window disabled.

@@ -288,6 +288,9 @@ the key and another for the value. Changing the format converts what is
 already typed, if possible. On accepting, both are checked against their
 format. If you do not touch a field, its exact bytes are kept.
 
+When you edit a text, the lines you do not change keep their line endings, be
+they `\n`, `\r\n` or `\r`. The new ones get the most usual ending in that value.
+
 For the value there is also `json formatted`, after `json`, which shows the
 document indented. It is only for viewing: the value cannot be edited while it
 is chosen, and accepting saves the value as it was, not the indented text. To

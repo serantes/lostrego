@@ -2063,3 +2063,50 @@ def test_queries_need_a_double_click(window, monkeypatch, name):
     view.actions()[1].trigger()
     assert [page.text() for page in window.query_pages] == [
         'draft', 'SELECT 1']
+
+
+@pytest.mark.parametrize('original, text, expected', [
+    ('a\nb', 'a\nc\nd', 'a\nc\nd'),
+    ('a\r\nb\r\nc', 'a\nX\nc', 'a\r\nX\r\nc'),
+    ('a\r\nb', 'a\nnew\nb\n', 'a\r\nnew\r\nb\r\n'),
+    ('a\rb', 'a\nb\nc', 'a\rb\rc'),
+    # Mixed: only what is around the change could have another ending.
+    ('1\r\n2\n3\r\n4\n5', '1\n2\nX\n4\n5', '1\r\n2\nX\r\n4\n5'),
+    ('1\r\n2\n3\n4\r\n5', '1\n2\nX\n3\n4\n5', '1\r\n2\nX\n3\n4\r\n5'),
+    ('1\n2\r\n3\n4\r\n5\r\n', '1\n4\n5\n', '1\n4\r\n5\r\n'),
+    ('a\u2029b\r\nc', 'a\nb\nd', 'a\u2029b\r\nd'),
+    ('a\u2029b', 'a\nb\nc', 'a\u2029b\nc'),
+    ('a\r\n', '', ''), ('a\r\n\r\n', 'a\n\n\n', 'a\r\n\r\n\r\n')])
+def test_line_endings(original, text, expected):
+    """An edited text keeps the line endings it had."""
+    assert dialogs.restore_line_ends(text, original) == expected
+
+
+def test_record_dialog_keeps_line_endings():
+    """Also through changes of format, and without undoing them."""
+    app = QApplication.instance() or QApplication([])
+    flags = dict.fromkeys(core.TABLE_FLAGS, False)
+    dialog = RecordDialog(('auto', 'auto'), flags, (b'k', b'a\r\nb\r\n'))
+    combo, edit = dialog.combos['value'], dialog.value_edit
+    edit.moveCursor(QTextCursor.MoveOperation.End)
+    QTest.keyClicks(edit, 'c')
+    QTest.keyClick(edit, Qt.Key.Key_Return)
+    assert dialog.values() == (b'k', b'a\r\nb\r\nc\r\n')
+    combo.setCurrentText('hex')
+    assert dialog.values()[1] == b'a\r\nb\r\nc\r\n'
+    # What is typed in hexadecimal is meant to be exactly that.
+    edit.setPlainText(b'a\nb\nc'.hex())
+    combo.setCurrentText('utf-8')
+    assert dialog.values()[1] == b'a\nb\nc'
+    # The indented JSON is not the text that is saved.
+    dialog = RecordDialog(('auto', 'json'), flags, (b'k', b'{"a":\r\n1}'))
+    dialog.value_edit.setPlainText('{"a":\n2}')
+    dialog.combos['value'].setCurrentText('json formatted')
+    assert dialog.values()[1] == b'{"a":\r\n2}'
+    dialog.combos['value'].setCurrentText('json')
+    assert dialog.values()[1] == b'{"a":\r\n2}'
+    # A new record has no other endings to keep.
+    dialog = RecordDialog(('auto', 'auto'), flags)
+    dialog.value_edit.setPlainText('a\nb')
+    assert dialog.values()[1] == b'a\nb'
+    assert app is not None

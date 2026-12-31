@@ -2,6 +2,7 @@
 
 import re
 import time
+from collections import Counter
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFontDatabase, QKeySequence
@@ -47,6 +48,41 @@ COUNTED = (ADDED, REMOVED, CHANGED)
 MAX_LINE_CHARS = 80  # Longer texts get a multi-line field.
 # Characters that the editor always turns into line breaks.
 PARAGRAPH_RE = re.compile('[\u2029\ufdd0\ufdd1]')
+LINE_END_RE = re.compile('(\r\n|[\r\n\u2029\ufdd0\ufdd1])')
+
+
+def restore_line_ends(text, original):
+    """Give an edited text the line endings it had before.
+
+    The editor unifies them. The lines that have not changed keep theirs, and
+    the new ones get the most usual one.
+    """
+    parts = LINE_END_RE.split(original)
+    old, ends = parts[::2], parts[1::2]
+    if set(ends) <= {'\n'}:
+        return text
+    new = text.split('\n')
+    count, common = len(new) - 1, min(len(old), len(new))
+    first = last = 0  # Equal lines at the beginning and at the end.
+    while first < common and old[first] == new[first]:
+        first += 1
+    while last < common - first and old[-1 - last] == new[-1 - last]:
+        last += 1
+    usual = Counter(end for end in ends
+                    if not PARAGRAPH_RE.match(end)).most_common(1)
+    usual = usual[0][0] if usual else '\n'
+    result = []
+    for index, line in enumerate(new[:-1]):
+        left = count - index
+        if index < min(first, len(ends)) or (
+                left > last and count == len(ends)):
+            end = ends[index]
+        elif left <= min(last, len(ends)):
+            end = ends[-left]
+        else:
+            end = usual
+        result += line, end
+    return ''.join([*result, new[-1]])
 
 
 class FormDialog(QDialog):
@@ -253,6 +289,8 @@ class RecordDialog(FormDialog):
         super().__init__('View record' if readonly else title, parent)
         self.resize(680, 460)
         self.record = record
+        # Bytes that the text of each part comes from.
+        self.source = dict(zip(('key', 'value'), record or (None, None)))
         self.readonly = readonly
         # Text of the value while its formatted JSON is shown instead.
         self.typed = None
@@ -330,8 +368,11 @@ class RecordDialog(FormDialog):
                    else self.encoded(part))
             if formatted and self.current[part] in DOCUMENT_CODECS:
                 raw = core.to_text(raw, self.current[part]).encode('utf-8')
-            self.set_text(part, core.format_json(raw) if formatted
-                          else core.to_text(raw, codec))
+            text = (core.format_json(raw) if formatted
+                    else core.to_text(raw, codec))
+            self.set_text(part, text)
+            if not formatted:
+                self.source[part] = raw
         except ValueError:
             pass  # Keep the text; it is validated on OK.
         if not formatted:
@@ -340,16 +381,16 @@ class RecordDialog(FormDialog):
     def encoded(self, part):
         """Bytes of the field; the original ones if left untouched."""
         codec, text = self.current[part], self.text(part)
-        if self.record:
-            raw = self.record[part == 'value']
+        raw = self.source[part]
+        if raw is not None:
             try:
                 original = core.to_text(raw, codec)
-                # The editor normalizes line endings.
-                if PARAGRAPH_RE.sub('\n', original.replace(
-                        '\r\n', '\n').replace('\r', '\n')) == text:
-                    return raw
             except ValueError:
                 pass
+            else:
+                text = restore_line_ends(text, original)
+                if text == original:
+                    return raw
         return core.encode(text, codec)
 
     def problem(self):
