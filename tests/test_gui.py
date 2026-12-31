@@ -1335,13 +1335,25 @@ def test_layout_is_remembered(window):
             name: splitter.sizes()
             for name, splitter in window.splitters.items()}
 
+    def let_shrink(window):
+        # What the panels need depends on the fonts: without any, as when the
+        # package is built, the sizes of this test would not fit.
+        for splitter in window.splitters.values():
+            for index in range(splitter.count()):
+                splitter.widget(index).setMinimumSize(1, 1)
+        # Each round of events tells only the next parent.
+        for _ in range(10):
+            app.processEvents()
+
     def start(settings):
         other = MainWindow(parse_args(['--refresh-seconds', '0']))
+        let_shrink(other)
         other.settings = settings
         other.restore_layout()
         other.show()
         return other
 
+    let_shrink(window)
     window.tabs.setCurrentIndex(1)
     window.resize(780, 610)
     app.processEvents()
