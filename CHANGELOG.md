@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1
+
+- The tests pass without fonts installed, as when the package is built. The
+  application does not change.
+
 ## 0.3.0
 
 - `ORDER BY` accepts several criteria, each with `ASC` or `DESC`, and `NULLS

@@ -9,7 +9,7 @@
 %define pythons python3
 
 Name:           lostrego
-Version:        0.3.0
+Version:        0.3.1
 Release:        1
 Summary:        Graphical manager for LMDB databases
 License:        GPL-3.0-or-later
@@ -82,6 +82,9 @@ python3 -m pytest -p no:cacheprovider -o pythonpath=
 %{_datadir}/icons/hicolor/scalable/apps/lostrego.svg
 
 %changelog
+* Thu Dec 31 2026 Ignacio Serantes <kde@aynoa.es> - 0.3.1
+- Fix a test that failed without fonts installed, as in the build service.
+
 * Thu Dec 31 2026 Ignacio Serantes <kde@aynoa.es> - 0.3.0
 - Extend the queries with joins by key, groups, functions, UPDATE, INSERT and
   EXPLAIN, and make them faster.
