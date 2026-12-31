@@ -405,6 +405,8 @@ for index in range(3000):
     with env.begin(write=True, db=table) as txn:
         txn.put(b'x', b'%d' % index)
         txn.put(b'y', b'%d' % index)
+    # Each copy keeps its pages: a very fast disk would fill the map.
+    time.sleep(0.001)
 ''')
     peer.expect('ready')
     targets = [db.backup(tmp_path / 'backups', compact) for _ in range(5)]
