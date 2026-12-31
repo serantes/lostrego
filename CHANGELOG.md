@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 - `ORDER BY` accepts several criteria, each with `ASC` or `DESC`, and `NULLS
   FIRST` or `NULLS LAST`.

@@ -9,7 +9,7 @@
 %define pythons python3
 
 Name:           lostrego
-Version:        0.2.0
+Version:        0.3.0
 Release:        1
 Summary:        Graphical manager for LMDB databases
 License:        GPL-3.0-or-later
@@ -82,6 +82,19 @@ python3 -m pytest -p no:cacheprovider -o pythonpath=
 %{_datadir}/icons/hicolor/scalable/apps/lostrego.svg
 
 %changelog
+* Thu Dec 31 2026 Ignacio Serantes <kde@aynoa.es> - 0.3.0
+- Extend the queries with joins by key, groups, functions, UPDATE, INSERT and
+  EXPLAIN, and make them faster.
+- Open several queries in tabs, save them, suggest names and show colors.
+- Open the databases read-only by default.
+- Import CSV and JSON files, and compare a database with a backup.
+- Add more formats: signed and floating point numbers, dates, UUID,
+  MessagePack and compressed values.
+- Filter by keys of any format, and go to a key or to the last page.
+- Cancel backups, dumps, checks and slow filters.
+- Fix values changed by the record form, failed exports that destroyed the
+  existing file, and writes lost if the data file was replaced.
+
 * Mon Dec 28 2026 Ignacio Serantes <kde@aynoa.es> - 0.2.0
 - Filter the Data tab by a text contained in the value.
 - Show JSON values indented, read-only, in the record form.
