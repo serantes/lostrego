@@ -1745,6 +1745,36 @@ class MainWindow(QMainWindow):
                 self.query_bar.setTabToolTip(
                     index, plain_tooltip(page.text()[:1000]))
 
+    def save_query_tabs(self):
+        """Remember the texts of the tabs, unless queries are not kept."""
+        pages = [page for page in self.query_pages if page.text().strip()]
+        if self.clears_queries() or not pages:
+            self.settings.remove('query_tabs')
+            return
+        self.settings.setValue('query_tabs', json.dumps({
+            'tabs': [[page.text(), page.saved_name] for page in pages],
+            'current': (pages.index(self.query_page)
+                        if self.query_page in pages else 0)},
+            ensure_ascii=False))
+
+    def restore_query_tabs(self):
+        """Open the tabs of the last session, without running them."""
+        try:
+            stored = json.loads(self.settings.value('query_tabs', ''))
+            tabs = [(str(text), str(name)) for text, name in stored['tabs']]
+            current = int(stored['current'])
+        except (KeyError, TypeError, ValueError):
+            return
+        saved = self.saved_queries()
+        for index, (text, name) in enumerate(tabs):
+            if index:
+                self.new_query()
+            self.query_page.saved_name = name if name in saved else ''
+            self.query_edit.setPlainText(text)
+        if 0 <= current < len(tabs):
+            self.query_bar.setCurrentIndex(current)
+        self.update_query_titles()
+
     def open_in_tab(self, view, use):
         """Put the current query of a list in another tab."""
         item = view.currentItem()
@@ -2380,6 +2410,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):  # noqa: N802
         """Close the database before quitting."""
         self.save_layout()
+        self.save_query_tabs()
         if self.clears_queries():
             self.settings.setValue('queries', [])
         self.cancel.set()

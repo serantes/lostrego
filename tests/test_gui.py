@@ -1958,3 +1958,50 @@ def test_full_database_in_a_tab(window, monkeypatch):
     settle(QApplication.instance(), window)
     assert window.query_label.text() == 'The database is full'
     assert not window.query_bar.tabText(0).startswith('▶')
+
+
+def test_query_tabs_are_remembered(window):
+    """The tabs come back with their texts, unless queries are cleared."""
+    settings = window.settings
+
+    def start():
+        other = MainWindow(parse_args(['--refresh-seconds', '0']))
+        other.settings = settings
+        other.restore_query_tabs()
+        return other
+
+    def tabs(window):
+        return [(page.text(), page.saved_name) for page in window.query_pages]
+
+    window.store_saved({'mine': 'SELECT 1', 'gone': 'SELECT 2'})
+    window.query_edit.setPlainText('SELECT "ñ"\n  FROM people')
+    for text, name in (('changed', 'mine'), ('', ''), ('other', 'gone')):
+        window.new_query()
+        window.query_page.saved_name = name
+        window.query_edit.setPlainText(text)
+    window.query_bar.setCurrentIndex(1)
+    window.close()
+    window.store_saved({'mine': 'SELECT 1'})
+    expected = [('SELECT "ñ"\n  FROM people', ''), ('changed', 'mine'),
+                ('other', '')]
+    for _ in range(2):
+        other = start()
+        assert tabs(other) == expected
+        assert other.query_bar.currentIndex() == 1
+        assert other.query_bar.tabText(1) == 'mine'
+        assert other.result is None and not other.pending
+        other.close()
+
+    for damaged in ('{', '[]', '{"tabs": [1], "current": 0}',
+                    '{"tabs": [], "current": 7}'):
+        settings.setValue('query_tabs', damaged)
+        other = start()
+        assert tabs(other) == [('', '')]
+        other.close()
+        assert not settings.contains('query_tabs')
+
+    other = start()
+    other.query_edit.setPlainText('secret')
+    settings.setValue('clear_queries', True)
+    other.close()
+    assert not settings.contains('query_tabs')

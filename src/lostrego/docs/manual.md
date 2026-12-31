@@ -363,8 +363,13 @@ can be dragged to sort them.
 
 One query runs at a time, marked with ▶. You can go on writing in other tabs
 meanwhile; the result goes to the tab that asked for it, and closing that tab
-cancels the query. Closing the database clears the results, not the texts. The
-tabs are not remembered on quitting: save the queries you want to keep.
+cancels the query. Closing the database clears the results, not the texts.
+
+The tabs are remembered on quitting: the next time they open with their texts,
+in the same order and without running them. The results and the undo history
+are not kept, nor the empty tabs. With several windows of the program, the tabs
+of the last one to quit are kept. If *Clear the last queries on exit* is
+checked in the settings, the tabs are not remembered.
 
 ### Colors
 
@@ -953,8 +958,8 @@ ones.
 ### Clearing the last queries
 
 *Clear the last queries on exit*, also in *Settings > Settings…*, empties the
-*Last queries* list every time you quit. It is off by default. The saved
-queries are never cleared.
+*Last queries* list every time you quit, and the query tabs are not remembered
+either. It is off by default. The saved queries are never cleared.
 
 ### Opening read-only
 
@@ -996,9 +1001,10 @@ buttons only work while their tab is visible.
 ### Where they are stored
 
 On Linux, in `~/.config/iserantes/lostrego/Lostrego.conf`: the history, the
-last queries, the saved ones, what you choose in *Settings*, the shortcuts you
-have changed, the formats of the tables, the last folders used, the size of
-the window and its panels and, if it has to be opened again, the last database.
+last queries, the saved ones, the query tabs, what you choose in *Settings*,
+the shortcuts you have changed, the formats of the tables, the last folders
+used, the size of the window and its panels and, if it has to be opened again,
+the last database.
 Nothing is stored in your databases.
 
 Versions up to 0.2.0 used `~/.config/lostrego/Lostrego.conf`. To keep those

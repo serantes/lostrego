@@ -59,6 +59,7 @@ def main():
     app.setDesktopFileName(APP_ID)
     app.setWindowIcon(QIcon.fromTheme(APP_ID, QIcon(str(ICON_PATH))))
     window = MainWindow(options)
+    window.restore_query_tabs()
     window.restore_layout()
     window.show()
     window.open_initial()

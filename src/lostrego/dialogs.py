@@ -105,7 +105,9 @@ class SettingsDialog(FormDialog):
         self.form.addRow('Recent databases to remember', self.history_size)
         self.clear_queries = QCheckBox('Clear the last queries on exit')
         self.clear_queries.setChecked(clear_queries)
-        self.clear_queries.setToolTip('The saved queries are kept')
+        self.clear_queries.setToolTip(
+            'The query tabs are not remembered either. The saved queries '
+            'are kept')
         self.form.addRow('', self.clear_queries)
         self.readonly = QCheckBox('Open databases read-only by default')
         self.readonly.setChecked(readonly)

@@ -30,7 +30,8 @@
   keys, and `COUNT(*)` without `WHERE` reads no records.
 - `ORDER BY key` with `LIMIT` only reads the records it needs, and queries do
   not copy the large values they do not use.
-- Several queries can be open in tabs, each with its own result.
+- Several queries can be open in tabs, each with its own result. The tabs are
+  remembered on quitting.
 - *Readers* shows the program, the user, the access and the command of every
   process that has the database open, how long it has been reading and which
   one keeps the oldest version.
