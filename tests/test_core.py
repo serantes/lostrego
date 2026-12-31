@@ -979,3 +979,42 @@ def test_copies_reach_the_disk_first(db, tmp_path, monkeypatch, operation):
     last = len(events) - 1 - events[::-1].index('replace')
     assert folder.parent.stat().st_ino in events[last:] or (
         folder.stat().st_ino in events[last:])
+
+
+@pytest.mark.parametrize('codec, integer, keys, text, expected', [
+    ('auto', True, [7, 10, 100, 256, 1000], '10', [10, 100, 1000]),
+    ('u32-be', False, [7, 10, 100, 1000], '100', [100, 1000]),
+    ('i32-le', False, [b'\xff' * 4, b'\1\0\0\0'], '-1', [b'\xff' * 4]),
+    ('unix32-be', False, [b'\0\0\0\0', b'\x60\0\0\0'], '1970-01-01 00',
+     [b'\0\0\0\0']),
+    ('auto', False, [b'\0\xff', b'0x00', b'a'], '0x00', [b'\0\xff', b'0x00']),
+    ('utf-8', False, [b'\xff\1', b'a'], '0xff01', [b'\xff\1']),
+    ('auto', False, [b'{"a":1}', b'{"b":1}'], '{"a": 1}', [b'{"a":1}']),
+    ('json', False, [b'"abc"', b'"b"'], 'ab', [b'"abc"']),
+    ('auto', False, [b'ab', b'abc', b'b'], 'ab', [b'ab', b'abc']),
+    ('hex', False, [b'\xab\1', b'\xa0', b'\x0a'], 'A', [b'\xa0', b'\xab\1']),
+    ('hex', False, [b'\xab\1', b'\xa0'], '0xAB', [b'\xab\1'])])
+def test_key_prefix(tmp_path, codec, integer, keys, text, expected):
+    """The filter finds the keys by what is shown of them."""
+    def raw(key):
+        if isinstance(key, bytes):
+            return key
+        return (key.to_bytes(8, sys.byteorder) if integer
+                else key.to_bytes(4, 'big'))
+
+    manager = core.LmdbManager()
+    manager.create(tmp_path / 'db', map_size=2 ** 20)
+    manager.create_table('t', integerkey=integer)
+    for key in keys:
+        manager.save_record('t', raw(key), b'v')
+    found = manager.page('t', prefix=core.key_prefix(text, codec, integer))
+    assert [key for key, _ in found.records] == list(map(raw, expected))
+    # Every key can be found by its whole text.
+    for key in map(raw, keys):
+        shown = core.display(core.decode(key, codec, integer))
+        prefix = core.key_prefix(shown, codec, integer)
+        assert key in [record[0] for record in manager.page(
+            't', prefix=prefix).records]
+        page = manager.page('t', core.Before(), prefix=prefix)
+        assert key in [record[0] for record in page.records]
+    manager.close()

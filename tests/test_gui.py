@@ -1595,23 +1595,28 @@ def test_new_formats_in_the_form():
 
 
 def test_prefix_with_new_formats(window):
-    """The prefix of a UUID is hexadecimal; dates have none."""
+    """The prefix of a UUID or a date is that of its text."""
     app = QApplication.instance()
     raw = bytes.fromhex('f81d4fae7dec11d0a76500a0c91e6bf6')
     window.manager.save_record('people', raw, b'x')
     window.key_codec.setCurrentText('uuid')
     window.filter.setText('f81d4fae-7')
     window.apply_filter()  # Half a byte.
-    assert len(window.messages) == 1
+    settle(app, window)
+    assert len(window.data_model.rows) == 1
     window.filter.setText('f81d4fae-7dec')
     window.apply_filter()
     settle(app, window)
     assert [row[0] for row in window.data_model.rows] == [
         'f81d4fae-7dec-11d0-a765-00a0c91e6bf6']
+    window.manager.save_record('people', (1).to_bytes(8, 'big'), b'x')
     window.key_codec.setCurrentText('unix64-be')
-    window.filter.setText('2026')
+    window.filter.setText('1970-01')
     window.apply_filter()
-    assert 'does not apply' in window.messages[-1]
+    settle(app, window)
+    assert [row[0] for row in window.data_model.rows] == [
+        '1970-01-01 00:00:01']
+    assert not window.messages
 
 
 def test_moving_through_pages(window, monkeypatch):
@@ -2218,3 +2223,39 @@ def test_joins_in_the_window(window):
     settle(app, window)
     assert edit.popup.item(0).text() == 'name'
     assert not window.messages
+
+
+def test_paste_a_number_in_the_filter(window):
+    """A copied key is found, whatever its format."""
+    app = QApplication.instance()
+    window.manager.create_table('ints', integerkey=True)
+    for number in (5, 10, 100, 256):
+        window.manager.save_record('ints', number.to_bytes(8, sys.byteorder),
+                                   b'%d' % number)
+    window.refresh()
+    settle(app, window)
+    window.select_table('ints')
+    settle(app, window)
+    window.data_view.selectRow(3)
+    menu = QMenu()
+    window.fill_data_menu(menu)
+    menu.actions()[0].trigger()
+    assert QApplication.clipboard().text() == '256'
+
+    def values():
+        settle(app, window)
+        return [value for _, value in window.page.records]
+
+    window.filter.paste()
+    window.apply_filter()
+    assert values() == [b'256']
+    window.filter.setText('10')
+    window.apply_filter()
+    assert values() == [b'10', b'100']
+    # With another format, it looks for what is shown then.
+    window.key_codec.setCurrentText('hex')
+    assert values() == [] if sys.byteorder == 'little' else [b'256']
+    window.key_codec.setCurrentText('auto')
+    assert values() == [b'10', b'100']
+    window.filter.clear()
+    assert len(values()) == 4 and not window.messages

@@ -44,6 +44,8 @@
   numbers and comments.
 - *Compare with a backup…*, in the *Database* menu, shows the records added,
   removed and changed since a backup or a dump.
+- The key filter works with every format, numbers and dates included: a copied
+  key can be pasted in it.
 - *Go to key…* (Ctrl+G) and buttons for the first and last page in the *Data*
   tab.
 - New formats for keys and values: integers with sign, floating point numbers,

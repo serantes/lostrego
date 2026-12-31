@@ -361,6 +361,8 @@ class MainWindow(QMainWindow):
             edit.textChanged.connect(
                 lambda text: None if text else self.apply_filter())
             row.addWidget(edit, 1)
+        self.filter.setToolTip(
+            'Beginning of the key as it is shown, or a whole copied one')
         self.value_filter.setToolTip(
             'Case-sensitive. It may have to read the whole table')
         self.auto_refresh = QCheckBox('Auto-refresh')
@@ -1409,10 +1411,13 @@ class MainWindow(QMainWindow):
         if self.is_open:
             self.set_codecs(self.table, self.current_codecs())
         prefix, contains = self.page_filter
-        codec = self.value_codec.currentText()
-        if contains and contains[1] != codec:
-            # The filter looks at the text shown, which has changed.
-            self.page_filter = prefix, (contains[0], codec)
+        # The filters may look at the text shown, which changes.
+        if isinstance(prefix, tuple):
+            prefix = prefix[0], self.key_codec.currentText()
+        if contains:
+            contains = contains[0], self.value_codec.currentText()
+        if (prefix, contains) != self.page_filter:
+            self.page_filter = prefix, contains
             self.positions, self.arrival = [None], None
             self.load_page()
         elif self.page_loading:
@@ -1424,22 +1429,11 @@ class MainWindow(QMainWindow):
         """Filter by key prefix and by text in the value."""
         if not self.is_open or self.page is None:
             return
-        codec = self.key_codec.currentText()
-        prefix = self.filter.text()
-        if prefix and (codec not in ('auto', 'utf-8', 'json', 'hex', 'uuid')
-                       or self.page.flags['integerkey']):
-            QMessageBox.information(
-                self, 'Filter', 'The prefix does not apply to integer keys, '
-                'nor to those with a binary format. Use the Query tab '
-                'instead, for example: key >= 100')
-            return
-        try:
-            if codec == 'uuid':
-                prefix, codec = prefix.replace('-', ''), 'hex'
-            prefix = core.encode(prefix, 'hex' if codec == 'hex' else 'utf-8')
-        except ValueError as exc:
-            QMessageBox.warning(self, 'Filter', str(exc))
-            return
+        prefix = b''
+        if self.filter.text().strip():
+            prefix = core.key_prefix(self.filter.text(),
+                                     self.key_codec.currentText(),
+                                     self.page.flags['integerkey'])
         text = self.value_filter.text()
         filters = prefix, ((text, self.value_codec.currentText()) if text
                            else None)

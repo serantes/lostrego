@@ -231,9 +231,35 @@ def display(value):
         return value
     if isinstance(value, bytes):
         return '0x' + value.hex()
+    if type(value) is int:
+        return str(value)  # Like JSON, but much faster.
     if value is None:
         return 'null'
     return json.dumps(value, ensure_ascii=False)
+
+
+def key_prefix(text, codec, integer=False):
+    """Filter for the keys that are shown starting with a text.
+
+    Return their first bytes, which lead straight to them, if they are those
+    of the text. Otherwise, as with the numbers, return ``(text, codec)``, to
+    compare it with each key as it is shown.
+    """
+    if not integer:
+        # Bytes are shown as 0x00ff, also among the texts, and JSON may be
+        # written in another way.
+        if codec == 'utf-8' or codec == 'auto' and text[:1] not in ('{', '['):
+            if not text.startswith('0x'):
+                return text.encode('utf-8')
+        elif codec in ('hex', 'uuid'):
+            digits = text.strip()
+            if codec == 'uuid':
+                digits = digits.replace('-', '')
+            try:
+                return encode(digits, 'hex')
+            except ValueError:
+                text = text.lower()  # Half a byte, for example.
+    return text.strip(), codec
 
 
 # --------------------------------------------------------------------------
@@ -825,6 +851,9 @@ class LmdbManager:
         ``start`` may also be a :class:`Before`. Without enough records before
         that position, the page is the first one, complete.
 
+        ``prefix`` may also be a ``(text, codec)`` pair, for the keys whose
+        display text with that codec starts with the text.
+
         ``contains`` is a ``(text, codec)`` pair: only values whose display
         text with that codec contains the text are returned. It may read the
         whole table, so setting the ``cancel`` event interrupts it.
@@ -833,6 +862,9 @@ class LmdbManager:
         allowed to have disappeared in the meantime.
         """
         records, size, next_pos = [], 0, None
+        shown = None
+        if isinstance(prefix, tuple):
+            shown, prefix = prefix, b''
         with self.read() as txn:
             database = open_table(self.env, txn, name)
             flags = table_flags(database, txn)
@@ -844,6 +876,9 @@ class LmdbManager:
                 if cancel is not None and cancel.is_set():
                     raise CancelledError('Read cancelled')
                 return (key.startswith(prefix)
+                        and (not shown or display(decode(
+                            key, shown[1], flags['integerkey'])).startswith(
+                                shown[0]))
                         and not (name is None
                                  and is_subdb(self.env, txn, key, value))
                         and (not contains or contains[0] in display(decode(

@@ -216,18 +216,20 @@ with one on the value they may have to read the whole table.
 There are two, and a record must meet both. Press Enter to apply them; clearing
 one removes it.
 
-**Key prefix** shows the keys that start with a text. If the *Key* format is
-`hex`, type the prefix in hexadecimal. It does not apply to integer keys: use a
-query such as `key >= 100`.
+**Key prefix** shows the keys that start with a text, as they are shown with the
+chosen *Key* format. You can copy a key and paste it here to find it, also if it
+is a number, a date or bytes such as `0x00ff`. As it is a beginning, `10` finds
+the keys 10, 100 and 1000; for a range, use a query such as `key >= 100`.
 
 **Text in the value** shows the values that contain a text anywhere,
 distinguishing upper and lower case. It searches the text as shown with the
 chosen *Value* format, including the part that does not fit in the cell.
 
-The key filter is immediate, except in a *reverse_key* table, where it reads
-the whole table. The value filter has to read the records one by
-one, up to the whole table if there are few matches; adding a key prefix
-narrows the search. Changing or clearing a filter interrupts a search in
+The key filter is immediate with texts, `hex` and `uuid`. With numbers, dates and
+other formats, bytes among texts, and in a *reverse_key* table, it has to go
+through the keys, because the table is not sorted by what is shown. The value
+filter has to read the records one by one, up to the whole table if there are
+few matches; adding an immediate key prefix narrows the search. Changing or clearing a filter interrupts a search in
 progress.
 
 If it takes more than a second, the status bar shows a *Cancel* button, also
