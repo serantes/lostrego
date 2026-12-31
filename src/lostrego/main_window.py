@@ -2068,6 +2068,8 @@ class MainWindow(QMainWindow):
             self.set_message(page, 'The database is open read-only')
             return
         codecs = self.codecs.get(query.table, ('auto', 'auto'))
+        for join in (query.explained or query).joins:
+            join.codecs = self.codecs.get(join.table, ('auto', 'auto'))
         self.cancel.clear()
         self.set_message(page, 'Running…')
         start = time.monotonic()

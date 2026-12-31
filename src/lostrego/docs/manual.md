@@ -450,7 +450,9 @@ with the last queries, it asks before replacing another one.
 
 ```
 SELECT [DISTINCT] * | expression [AS name] [, ...]
-    FROM table [WHERE condition]
+    FROM table [[AS] name]
+    [[LEFT] JOIN table [[AS] name] ON condition [...]]
+    [WHERE condition]
     [GROUP BY expression [, ...]] [HAVING condition]
     [ORDER BY expression [ASC | DESC] [NULLS FIRST | NULLS LAST] [, ...]]
     [LIMIT n [OFFSET n]]
@@ -466,7 +468,8 @@ EXPLAIN query
 ```
 
 Keywords can be written in upper or lower case, and a final `;` is optional.
-Only one query runs at a time. There are no joins, subqueries or `UNION`.
+Only one query runs at a time. There are no subqueries or `UNION`, and
+[joins](#joins) are by key.
 
 ### Tables and fields
 
@@ -624,6 +627,41 @@ SELECT value.city AS city, COUNT(*) AS people, ROUND(AVG(value.age), 1)
 ```sql
 SELECT DISTINCT value.city, value.country FROM people ORDER BY 2, 1
 ```
+
+### Joins
+
+`JOIN` adds to each row the record of another table whose key is the result of
+an expression:
+
+```sql
+SELECT o.key, o.value.total, p.value.name
+  FROM orders AS o
+  JOIN people AS p ON p.key = o.value.user_id
+  WHERE o.value.total > 100
+```
+
+- `AS` gives a table a short name for this query. With joins the word itself is
+  optional: `orders o`.
+- Every field needs the name of its table before: `o.key`, `p.value.name`. With
+  special characters, it all goes in double quotes: `"p.value.first name"`.
+- `JOIN` leaves out the rows without a match. `LEFT JOIN` keeps them, with
+  nulls, so `WHERE p.key IS NULL` finds the orders of people who do not exist.
+- `*` shows the key and the value of all the tables, and `p.*` those of one.
+- There can be several, one after another, and a table can be joined to itself
+  with two names.
+
+`ON` needs the **key** of the new table, compared by `=` with something of the
+tables before it: a field, or an expression such as `'u:' || o.value.user_id`.
+More conditions can be added with `AND`. Joining by any other field is not
+possible, because LMDB would have to read the whole table for each row.
+
+The key is searched as it is written in the chosen format, so a number finds
+the text `12`, but not `012`. If a key is repeated, in a *dupsort* table, there
+is a row for each of its values.
+
+The first table is the one that is scanned, so conditions on its key are the
+ones that [make it fast](#fast-and-slow-queries). Put first the one with fewer
+records to read. `DELETE`, `UPDATE` and `INSERT` work on a single table.
 
 ### Comments
 
@@ -788,6 +826,7 @@ EXPLAIN SELECT key, value.name FROM people
 | Access | Straight to some keys, a range of keys or the whole table, and why |
 | Prefix, From, To | The range, with the ends included |
 | Records | How many are read at most, out of those in the table |
+| Join | For each joined table, the condition to find its records |
 | Order | Whether it follows the table or has to sort in memory |
 | Stops | When it can end without reading the rest |
 

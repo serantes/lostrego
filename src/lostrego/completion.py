@@ -15,7 +15,15 @@ from .core import (
     table_flags,
 )
 from .expressions import AGGREGATES, FUNCTIONS
-from .query import KEYWORDS, RESERVED, TOKEN_RE, Token
+from .joining import FIELDS
+from .query import (
+    JOIN_WORDS,
+    KEYWORDS,
+    OTHER_JOINS,
+    RESERVED,
+    TOKEN_RE,
+    Token,
+)
 
 SAMPLE_RECORDS = 300  # From each end of the table.
 SAMPLE_SECONDS = 0.2  # For each end of the table.
@@ -23,15 +31,15 @@ MAX_DEPTH = 12
 MAX_MEMBERS = 500
 MAX_ELEMENTS = 10
 NAME_RE = re.compile(r'@?[^\W\d](?:[\w.]|-(?!-))*')
-FIELDS = ('key', 'value', 'size')
 SYNTAX = [
     *(f'{name.upper()}(' for name in sorted(
         {*FUNCTIONS, *AGGREGATES, 'cast', 'now'})),
     'GROUP BY', 'ORDER BY', 'NULLS FIRST', 'NULLS LAST',
     *(word.upper() for word in sorted(KEYWORDS - {'by', 'group', 'order'})),
 ]
-# Words that only make sense in the queries that start with others.
-OWN_WORDS = {'update': 'SET', 'insert': 'VALUES'}
+# Words that only make sense in some queries, given the first one.
+OWN_WORDS = {'select': ['JOIN', 'LEFT JOIN', 'ON'], 'update': ['SET'],
+             'insert': ['VALUES']}
 
 
 @dataclass
@@ -181,12 +189,62 @@ def expects_table(before):
     if not before:
         return False
     words = [token.text.lower() for token in before[:3]]
-    return is_keyword(before[-1], 'from') or words in (
-        ['update'], ['insert', 'into'])
+    return (is_keyword(before[-1], 'from') or follows_join(before)
+            or words in (['update'], ['insert', 'into']))
+
+
+def follows_join(before):
+    """Tell whether the last token is JOIN, and not a table called so."""
+    return (len(before) > 1 and before[-1].kind == 'name'
+            and before[-1].text.lower() == 'join'
+            and any(is_keyword(token, 'from') for token in before[:-1])
+            and not is_keyword(before[-2], 'from', 'as'))
+
+
+def query_sources(context):
+    """Tables after FROM and JOIN, by their name in the query."""
+    sources = {}
+    for tokens in (context.before, context.after):
+        # After the word being typed there may be only some of the joins.
+        seen = any(is_keyword(token, 'from') for token in context.before)
+        for index, token in enumerate(tokens[1:], 1):
+            previous = tokens[index - 1]
+            if token.kind not in ('name', 'quoted', 'keyword') or not (
+                    is_keyword(previous, 'from')
+                    or follows_join(tokens[:index])
+                    or seen and previous.text.lower() == 'join'):
+                continue
+            table = (None if token.text == MAIN_LABEL else token.text
+                     if token.kind == 'keyword' else token.value)
+            following = tokens[index + 1:index + 3]
+            explicit = following and is_keyword(following[0], 'as')
+            following = following[1:] if explicit else following[:1]
+            name = MAIN_LABEL if table is None else table
+            if following and following[0].kind in ('name', 'quoted') and (
+                    following[0].text.lower()
+                    not in JOIN_WORDS | OTHER_JOINS):
+                name = following[0].value
+            sources[name] = table
+    return sources
+
+
+def split_source(context):
+    """Divide the word into the name of a table, with its dot, and the rest."""
+    name, dot, rest = context.word.partition('.')
+    if dot and name not in FIELDS and name in query_sources(context):
+        return name + dot, rest
+    return '', context.word
 
 
 def query_table(context, default=None):
-    """Table of the query, or ``default`` if it is not written yet."""
+    """Table that the word belongs to.
+
+    Without the name of one of them, it is the first of the query, or
+    ``default`` if it is not written yet.
+    """
+    source, _ = split_source(context)
+    if source:
+        return query_sources(context)[source[:-1]]
     for tokens in (context.before, context.after):
         for index, following in enumerate(tokens[1:], 1):
             if expects_table(tokens[:index]) and following.kind in (
@@ -224,7 +282,7 @@ def suggest_tables(word, tables):
     return result
 
 
-def suggest_members(word, members):
+def suggest_members(word, members, source=''):
     """Names inside the JSON value, following the path in ``word``."""
     _, *path, last = word.split('.')
     for name in path:
@@ -232,7 +290,8 @@ def suggest_members(word, members):
     names = sorted(matching(members, last), key=lambda name: (
         (0, int(name), '') if name.isdecimal() else (1, 0, name.lower())))
     parent = word[:len(word) - len(last)]
-    return [Suggestion(name, quote(parent + name), bool(members[name]))
+    return [Suggestion(name, quote(source + parent + name),
+                       bool(members[name]))
             for name in names]
 
 
@@ -246,15 +305,24 @@ def suggest_words(context):
         fields = []
     else:
         own = OWN_WORDS.get(before[0].text.lower())
-        names = [own, *SYNTAX] if own else SYNTAX
+        names = [*own, *SYNTAX] if own else SYNTAX
+        sources = query_sources(context)
         aliases = [following.value for tokens in (context.before,
                                                   context.after)
                    for token, following in zip(tokens, tokens[1:])
                    if is_keyword(token, 'as')
-                   and following.kind in ('name', 'quoted')]
-        fields = dict.fromkeys([*FIELDS, *aliases])
+                   and following.kind in ('name', 'quoted')
+                   and following.value not in sources]
+        # With several tables, the fields need the name of theirs.
+        own = FIELDS if len(sources) < 2 else ()
+        fields = dict.fromkeys([*own, *aliases])
     result = [Suggestion(name, quote(name))
               for name in matching(fields, word)]
+    if before and (len(sources) > 1 or any(
+            name not in (table, MAIN_LABEL)
+            for name, table in sources.items())):
+        result += [Suggestion(f'{name}.', quote(f'{name}.'), True)
+                   for name in matching(sources, word)]
     if not context.quoted:
         for name in matching(names, word):
             text = name.lower() if word.islower() else name
@@ -275,12 +343,16 @@ def suggest(context, tables, members):
         word is already complete.
     """
     before = context.before
+    source, rest = split_source(context)
     if expects_table(before):
         result = suggest_tables(context.word, tables)
     elif before and is_keyword(before[-1], 'as'):
         return []  # It is a new name.
-    elif context.word.startswith('value.'):
-        result = suggest_members(context.word, members)
+    elif rest.startswith('value.'):
+        result = suggest_members(rest, members, source)
+    elif source:
+        result = [Suggestion(name, quote(source + name))
+                  for name in matching(FIELDS, rest)]
     else:
         result = suggest_words(context)
     if len(result) == 1 and result[0].completes(context.word):

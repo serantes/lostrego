@@ -2187,3 +2187,34 @@ def test_cancel_filter(window, monkeypatch):
     window.page_cancel.set()  # Only to release the test.
     settle(app, window)
     assert not window.messages
+
+
+def test_joins_in_the_window(window):
+    """Each table of a join uses the formats chosen for it."""
+    app = QApplication.instance()
+    window.manager.create_table('codes')
+    window.manager.save_record('codes', b'\x00\x07', b'\x00\x01')
+    window.manager.save_record('people', b'q', b'7')
+    window.refresh()
+    settle(app, window)
+    window.set_codecs('codes', ('hex', 'hex'))
+    window.tabs.setCurrentIndex(1)
+    text = ("SELECT p.key, c.value FROM people p JOIN codes c "
+            "ON c.key = '000' || p.value WHERE p.key = 'q'")
+    window.query_edit.setPlainText(text)
+    window.run_query()
+    settle(app, window)
+    assert window.result.columns == ['p.key', 'c.value']
+    assert window.result.rows == [['q', '0001']]
+    window.query_edit.setPlainText(f'EXPLAIN {text}')
+    window.run_query()
+    settle(app, window)
+    assert 'key hex, value hex' in dict(window.result.rows)['Join c']
+    # The suggestions are those of the table before the dot.
+    edit = window.query_edit
+    edit.setPlainText('SELECT * FROM codes c JOIN people p ON p.value.')
+    edit.moveCursor(QTextCursor.MoveOperation.End)
+    edit.suggest()
+    settle(app, window)
+    assert edit.popup.item(0).text() == 'name'
+    assert not window.messages

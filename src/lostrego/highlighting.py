@@ -14,15 +14,17 @@ from PySide6.QtGui import (
 )
 
 from .expressions import AGGREGATES, FUNCTIONS
-from .query import KEYWORDS, TOKEN_RE
+from .query import JOIN_WORDS, KEYWORDS, TOKEN_RE
 
 CALLS = {*FUNCTIONS, *AGGREGATES, 'cast', 'now'}
 # Words that are only special in some queries, given the first one.
-CONTEXTUAL = {'update': {'set'}, 'insert': {'into', 'values'}}
+CONTEXTUAL = {'select': JOIN_WORDS, 'update': {'set'},
+              'insert': {'into', 'values'}}
 ACTIONS = ['', 'other', *CONTEXTUAL]
 NULLS_RE = re.compile(r'(nulls)\s+(first|last)\b', re.IGNORECASE)
 CALL_RE = re.compile(r'\s*\(')
-FIELD_RE = re.compile(r'(?:key|value|size)(?![^.])')
+# With joins, the name of the table goes before.
+FIELD_RE = re.compile(r'(?:[^.]+\.)?(?:key|value|size)(?![^.])')
 # What can go on in the next line, and how it ends.
 OPENINGS = ['', "'", '"', '/*']
 KINDS = {"'": 'string', '"': 'field', '/*': 'comment'}

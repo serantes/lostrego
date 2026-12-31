@@ -72,6 +72,22 @@ def explain_access(plan, query):
     yield 'Access', f'The whole table: {reason}'
 
 
+def table_label(name):
+    """Name of a table for the user."""
+    return MAIN_LABEL if name is None else name
+
+
+def explain_joins(txn, plan, query):
+    """Yield a step for each joined table."""
+    for join, source in zip(query.joins, plan.joined):
+        entries = txn.stat(source.database)['entries']
+        yield f'Join {join.name}', (
+            f'{table_label(join.table)}, {entries:n} records: straight to '
+            f'the key for each row, {join.text}'
+            + ('. Without a match, nulls' if join.left else '')
+            + f'. Formats: key {source.codecs[0]}, value {source.codecs[1]}')
+
+
 def explain_order(txn, plan, query):
     """Yield the steps after reading the records of a SELECT."""
     limit = DEFAULT_QUERY_LIMIT if query.limit is None else query.limit
@@ -110,7 +126,7 @@ def explain(manager, query, codecs=('auto', 'auto'), cancel=None):
             entries -= len(table_names(env, txn))
         plan = make_plan(env, txn, query, codecs)
         flags = [flag for flag, active in plan.flags.items() if active]
-        label = MAIN_LABEL if query.table is None else query.table
+        label = table_label(query.table)
         steps += [
             ('Query', query.action.upper() + (
                 '' if query.action == 'select' else ', not run')),
@@ -126,12 +142,14 @@ def explain(manager, query, codecs=('auto', 'auto'), cancel=None):
             steps.append(('Writes', 'Empties the table, without reading it'))
         else:
             steps += explain_access(plan, query)
+            steps += explain_joins(txn, plan, query)
             count, exact = ((entries, True) if not plan.narrowed
                             else count_records(env, txn, query, plan, cancel))
             steps.append(('Records', f'{"" if exact else "More than "}'
                                      f'{count:n} of {entries:n}'))
             if query.where is not None:
-                steps.append(('WHERE', 'Checked on each of them'))
+                steps.append(('WHERE', 'Checked on each of them' + (
+                    ', before joining if it can be' if query.joins else '')))
             if query.action == 'select':
                 steps += explain_order(txn, plan, query)
             else:

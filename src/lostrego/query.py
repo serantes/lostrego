@@ -3,7 +3,9 @@
 Grammar::
 
     SELECT [DISTINCT] * | expression [AS name] [, ...]
-        FROM table [WHERE condition]
+        FROM table [[AS] name]
+        [[LEFT] JOIN table [[AS] name] ON condition [...]]
+        [WHERE condition]
         [GROUP BY expression [, ...]] [HAVING condition]
         [ORDER BY expression [ASC | DESC] [NULLS FIRST | LAST] [, ...]]
         [LIMIT n [OFFSET n]]
@@ -13,11 +15,12 @@ Grammar::
         VALUES (expression [, ...]) [, ...]
     EXPLAIN query
 
-UPDATE and INSERT are run by :mod:`lostrego.changes`, and EXPLAIN by
-:mod:`lostrego.explaining`.
+UPDATE and INSERT are run by :mod:`lostrego.changes`, EXPLAIN by
+:mod:`lostrego.explaining` and the joins by :mod:`lostrego.joining`.
 
 Fields: ``key``, ``value``, ``size`` (bytes in the value) and, if the value
 is JSON, paths such as ``value.customer.name`` or ``value.lines.0.price``.
+With joins, the name of the table goes before: ``people.key``.
 
 Expressions: fields, literals, ``+ - * / %``, ``||`` to join texts,
 functions, ``CAST(x AS type)`` and ``CASE WHEN ... THEN ... ELSE ... END``.
@@ -82,6 +85,7 @@ from .expressions import (
     sort_key,
 )
 from .formats import FORMATS, ORDERS, SIGNED_CODECS, TIME_CODECS
+from .joining import FIELDS, Join, Joiner, Source, lookup
 
 DEFAULT_QUERY_LIMIT = 1000
 
@@ -105,6 +109,9 @@ KEYWORDS = RESERVED | {
     'as', 'distinct', 'group', 'having', 'case', 'when', 'then', 'else',
     'end',
 }
+# Only special after a table, so they are valid names anywhere else.
+JOIN_WORDS = {'join', 'inner', 'left', 'outer', 'on'}
+OTHER_JOINS = {'right', 'full', 'cross', 'natural'}
 
 
 @dataclass
@@ -150,6 +157,8 @@ class Query:
 
     action: str
     table: str | None = None
+    name: str = ''  # Of the table in the query.
+    joins: list = field(default_factory=list)
     columns: list = field(default_factory=list)
     where: Node | None = None
     distinct: bool = False
@@ -234,6 +243,7 @@ class Parser:
         self.tokens = tokenize(text)
         self.index = 0
         self.aliases = {}
+        self.names = []  # Of the tables, in order.
         # In ORDER BY a name given with AS hides a field called the same.
         self.alias_first = False
 
@@ -289,12 +299,22 @@ class Parser:
     def select(self):
         """Parse what follows SELECT."""
         query = Query('select')
+        # The tables go first, to know what the names before them are.
+        start, end = self.index, None
+        while self.token.kind != 'end' and not self.accept('from'):
+            self.index += 1
+        if self.token.kind != 'end':
+            self.tables(query)
+            end = self.index
+        self.index = start
         query.distinct = self.accept('distinct') is not None
         query.columns = self.column()
         while self.accept(','):
             query.columns += self.column()
         self.expect('from')
-        query.table = self.table()
+        if end is None:
+            self.fail('expected a table name')
+        self.index = end
         query.where = self.where()
         if self.accept('group'):
             self.expect('by')
@@ -312,6 +332,76 @@ class Parser:
             if self.accept('offset'):
                 query.offset = self.integer()
         return query
+
+    def tables(self, query):
+        """Parse what follows FROM: a table and those joined to it."""
+        query.table = self.table()
+        start, explicit = self.index, self.token.value == 'as'
+        query.name = self.table_name(query.table)
+        self.names, end = [query.name], self.index
+        while kind := self.join_kind():
+            table = self.table()
+            self.names.append(self.table_name(table))
+            self.check_names()
+            self.expect_word('on')
+            first = self.index
+            on = self.condition()
+            if any(find(on, 'aggregate')):
+                raise QueryError('ON cannot use functions such as COUNT or '
+                                 'MAX')
+            key, name = lookup(on, self.names), self.names[-1]
+            if key is None:
+                raise QueryError(
+                    f'ON needs {name}.key = something of the tables before '
+                    'it: only the key can be searched without reading the '
+                    'whole table')
+            query.joins.append(Join(name, table, on, key, kind == 'left',
+                                    self.source(first, self.index)))
+        if not query.joins and end > start and not explicit:
+            self.index = start  # It may be a keyword with a typo.
+            self.fail('unexpected text; a name for the table needs AS')
+
+    def join_kind(self):
+        """Consume the words that announce a join."""
+        token = self.token
+        if token.kind == 'name' and token.value.lower() in OTHER_JOINS:
+            raise QueryError('The joins available are JOIN and LEFT JOIN')
+        kind = None
+        if self.accept_word('left'):
+            kind = 'left'
+            self.accept_word('outer')
+        elif self.accept_word('inner'):
+            kind = 'inner'
+        elif self.accept_word('join'):
+            return 'inner'
+        if kind:
+            self.expect_word('join')
+        return kind
+
+    def table_name(self, table):
+        """Name of a table in the query: the one given, or its own."""
+        given, token = self.accept('as'), self.token
+        special = (token.kind == 'name'
+                   and token.value.lower() in JOIN_WORDS | OTHER_JOINS)
+        if token.kind not in ('name', 'quoted') or special:
+            if given:
+                self.fail('expected a name after AS')
+            return MAIN_LABEL if table is None else table
+        if '.' in token.value or token.value in FIELDS:
+            raise QueryError(f'"{token.value}" cannot be the name of a table '
+                             'in the query')
+        self.index += 1
+        return token.value
+
+    def check_names(self):
+        """Require that the names of the joined tables tell them apart."""
+        for name in self.names:
+            if self.names.count(name) > 1:
+                raise QueryError(f'There are two tables called "{name}"; '
+                                 'name them with AS')
+            if '.' in name or name in FIELDS:
+                raise QueryError(f'Give the table "{name}" another name with '
+                                 'AS')
 
     def update(self):
         """Parse what follows UPDATE."""
@@ -405,13 +495,23 @@ class Parser:
         return node
 
     def column(self):
-        """Column of the result; an asterisk is two."""
+        """Column of the result; an asterisk is two for each table."""
+        token, following = self.token, self.tokens[self.index + 1:][:1]
+        chosen = None
         if self.accept('*'):
-            return [Column(name, Node('field', name))
-                    for name in ('key', 'value')]
+            chosen = range(len(self.names))
+        elif (token.kind in ('name', 'quoted') and token.value[-1] == '.'
+                and token.value[:-1] in self.names
+                and following[0].text == '*'):
+            self.index += 2
+            chosen = [self.names.index(token.value[:-1])]
+        if chosen is not None:
+            nodes = [self.field(index, name) for index in chosen
+                     for name in ('key', 'value')]
+            return [Column(self.label(node), node) for node in nodes]
         start = self.index
         node = self.expression()
-        label = (node.name if node.kind == 'field'
+        label = (self.label(node) if node.kind == 'field'
                  else self.source(start, self.index))
         if node == Node('aggregate', 'count', value=False):
             label = 'count'
@@ -419,6 +519,29 @@ class Parser:
             label = self.alias()
             self.aliases[label] = node
         return [Column(label, node)]
+
+    def field(self, index, name):
+        """Node of a field of one of the tables.
+
+        Those of the first one are called as if it were alone.
+        """
+        return Node('field', f'{self.names[index]}.{name}' if index
+                    else name)
+
+    def label(self, node):
+        """Name of the column of a field."""
+        if len(self.names) > 1 and node.name.partition('.')[0] in FIELDS:
+            return f'{self.names[0]}.{node.name}'
+        return node.name
+
+    def qualified(self, text):
+        """Field with the name of its table before, or ``None``."""
+        for index, name in enumerate(self.names):
+            rest = text.removeprefix(f'{name}.')
+            if rest != text and name not in FIELDS and (
+                    rest in FIELDS or rest.startswith('value.')):
+                return self.field(index, rest)
+        return None
 
     def source(self, start, end):
         """Text of some tokens, without comments or line breaks."""
@@ -566,21 +689,35 @@ class Parser:
 
     def name(self):
         """Field, or name given with AS."""
-        token = self.token
-        is_field = (token.value in ('key', 'value', 'size')
-                    or token.value.startswith('value.'))
+        token, following = self.token, self.tokens[self.index + 1]
+        text, size = token.value, 1
+        if (token.kind == 'name' and text[-1] == '.'
+                and following.kind == 'quoted'
+                and following.position == token.position + len(token.text)):
+            text, size = text + following.value, 2  # o."value.a b"
+        is_field = text in FIELDS or text.startswith('value.')
         node = None
         if self.alias_first or not is_field:
-            node = self.aliases.get(token.value) or next(
+            node = self.aliases.get(text) or next(
                 (node for name, node in self.aliases.items()
-                 if name.lower() == token.value.lower() and not is_field),
+                 if name.lower() == text.lower() and not is_field),
                 None)
         if node is None:
+            node = self.qualified(text)
+        if node is None:
+            joined = len(self.names) > 1
+            if is_field and joined:
+                raise QueryError(
+                    f'"{text}" is in several tables; write '
+                    + ' or '.join(f'{name}.{text}' for name in self.names))
             if not is_field:
-                self.fail('fields are key, value, size or value.path, and '
-                          'text goes in single quotes')
-            node = Node('field', token.value)
-        self.index += 1
+                self.fail(('the tables are ' + ', '.join(self.names)
+                           + f', and their fields {self.names[0]}.key, '
+                           f'{self.names[0]}.value.path…' if joined else
+                           'fields are key, value, size or value.path')
+                          + ', and text goes in single quotes')
+            node = Node('field', text)
+        self.index += size
         return node
 
     def function(self):
@@ -1033,6 +1170,7 @@ class Plan:
     codecs: tuple
     limits: KeyRange
     points: list | None
+    joined: list = field(default_factory=list)  # As ``Source``.
 
     @property
     def narrowed(self):
@@ -1049,22 +1187,33 @@ class Plan:
         return read(cursor, self.limits, self.flags)
 
 
-def make_plan(env, txn, query, codecs):
-    """Decide which keys a query has to read."""
-    database = open_table(env, txn, query.table)
-    flags = table_flags(database, txn)
+def open_source(env, txn, name, codecs):
+    """Open a table and find out how its keys are."""
+    database = open_table(env, txn, name)
+    flags, size = table_flags(database, txn), None
     key_codec, value_codec = codecs
-    if key_codec == 'auto' and flags['integerkey']:
+    if flags['integerkey']:
         # All keys in an integerkey table have the same size.
         with txn.cursor(database) as cursor:
             size = len(cursor.key()) if cursor.first() else 8
-        key_codec = f'u{size * 8}-{NATIVE_SUFFIX}'
+        if key_codec == 'auto':
+            key_codec = f'u{size * 8}-{NATIVE_SUFFIX}'
+    return Source(database, flags, (key_codec, value_codec), size)
+
+
+def make_plan(env, txn, query, codecs):
+    """Decide which keys a query has to read."""
+    source = open_source(env, txn, query.table, codecs)
+    database, flags = source.database, source.flags
+    key_codec, value_codec = source.codecs
     limits = key_range(query.where, key_codec, flags)
     merge_range(limits, signed_range(query.where, key_codec, flags), flags)
     points = query.where and key_points(query.where, key_codec, flags)
     return Plan(database, flags, (key_codec, value_codec), limits,
                 points and sorted(points,
-                                  key=lambda raw: order_key(raw, flags)))
+                                  key=lambda raw: order_key(raw, flags)),
+                [open_source(env, txn, join.table, join.codecs)
+                 for join in query.joins])
 
 
 def scan(env, txn, query, codecs, stats, cancel=None, backward=False):
@@ -1072,14 +1221,17 @@ def scan(env, txn, query, codecs, stats, cancel=None, backward=False):
     plan = make_plan(env, txn, query, codecs)
     stats.ranged = plan.narrowed
     context = (*plan.codecs, plan.flags)
-    with txn.cursor(plan.database) as cursor:
+    joiner = Joiner(env, txn, query, plan.joined, Row, stats, cancel)
+    with txn.cursor(plan.database) as cursor, closing(joiner):
         for key, value in plan.records(cursor, backward):
             if cancel is not None and cancel.is_set():
                 raise CancelledError('Query cancelled')
             if not (query.table is None and is_subdb(env, txn, key, value)):
                 stats.scanned += 1
                 row = Row(key, value, context)
-                if query.where is None or evaluate(query.where, row):
+                if query.joins:
+                    yield from joiner.complete(row)
+                elif query.where is None or evaluate(query.where, row):
                     yield row
 
 
@@ -1124,7 +1276,7 @@ def only_counts(query):
     """Tell whether a query only asks for the number of records."""
     # The main table does not qualify: it also holds the list of tables.
     return (query.grouped and query.where is None and not query.group
-            and query.table is not None
+            and query.table is not None and not query.joins
             and query.aggregates == [Node('aggregate', 'count',
                                           value=False)])
 
@@ -1185,6 +1337,9 @@ def table_order(txn, plan, query):
     if flags['reverse_key'] or (
             flags['dupsort'] and (backward or len(order) > 1)):
         return None  # Repeated keys: the order of their values matters.
+    if len(order) > 1 and any(source.flags['dupsort']
+                              for source in plan.joined):
+        return None  # A key gives several rows, to sort by the rest.
     texts = codec in ('auto', 'utf-8') and not flags['integerkey']
     if flags['integerkey']:
         with txn.cursor(plan.database) as cursor:
@@ -1258,7 +1413,8 @@ def execute(manager, query, codecs=('auto', 'auto'), cancel=None,
     limit = default_limit if query.limit is None else query.limit
     # One extra row tells whether the default limit truncates.
     wanted = query.offset + limit + (query.limit is None)
-    large = manager.has_large_values(query.table)
+    large = any(map(manager.has_large_values, [
+        query.table, *(join.table for join in query.joins)]))
     with manager.read(large) as txn:
         arguments = (manager.env, txn, query, codecs, result, cancel, wanted)
         selected = first_by_key(*arguments)
