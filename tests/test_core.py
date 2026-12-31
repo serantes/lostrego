@@ -1018,3 +1018,43 @@ def test_key_prefix(tmp_path, codec, integer, keys, text, expected):
         page = manager.page('t', core.Before(), prefix=prefix)
         assert key in [record[0] for record in page.records]
     manager.close()
+
+
+def test_quick_stats(tmp_path, monkeypatch):
+    """The main table is not read again until some time later."""
+    db = core.LmdbManager()
+    db.create(tmp_path / 'db', map_size=2 ** 20)
+    db.create_table('b')
+    names, reads = core.table_names, []
+    monkeypatch.setattr(core, 'table_names', lambda *args: (
+        reads.append(1), names(*args))[1])
+
+    def stats(quick=True):
+        found = db.stats(quick)
+        return [table.name for table in found.tables], found.provisional
+
+    monkeypatch.setattr(core, 'RESCAN_FACTOR', 10 ** 9)
+    assert stats() == ([None, 'b'], False)  # Nothing was known yet.
+    db.save_record('b', b'k', b'v')
+    assert stats() == ([None, 'b'], True) and len(reads) == 1
+    assert db.stats(True).tables[1].entries == 1
+    db.create_table('a')
+    assert stats() == ([None, 'b'], True)
+    assert stats(quick=False) == ([None, 'a', 'b'], False)
+    # A dropped table is noticed, even if there is now a record in its place.
+    db.drop_table('a')
+    assert stats() == ([None, 'b'], False)
+    db.drop_table('b')
+    db.save_record(None, b'b', b'v')
+    assert stats() == ([None], False)
+    # Another file has other tables.
+    other = core.LmdbManager()
+    other.create(tmp_path / 'other', map_size=2 ** 20)
+    other.create_table('new')
+    other.close()
+    assert stats() == ([None], True)
+    (tmp_path / 'other' / 'data.mdb').replace(tmp_path / 'db' / 'data.mdb')
+    assert stats() == ([None, 'new'], False)
+    monkeypatch.setattr(core, 'RESCAN_FACTOR', 0)
+    assert stats(quick=False) == stats() == ([None, 'new'], False)
+    db.close()

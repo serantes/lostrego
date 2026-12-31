@@ -347,6 +347,11 @@ place, for example when restoring a backup or compacting. The new file is
 opened and the log says so. Any operation checks it first, so nothing is
 written to the old file. If the file is missing, the status bar warns you.
 
+The names of the tables are among the records of `@main`, so finding them
+requires reading it whole. If it has hundreds of thousands of records, the
+automatic refresh only does it from time to time, and a table that another
+application creates may take some seconds to appear. *Refresh* always does it.
+
 ## Query tab
 
 Type a query and press **F9**, **Ctrl+Enter** or *Run*. *Cancel* interrupts a

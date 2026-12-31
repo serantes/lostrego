@@ -46,6 +46,8 @@
   removed and changed since a backup or a dump.
 - The key filter works with every format, numbers and dates included: a copied
   key can be pasted in it.
+- The automatic refresh does not read the whole `@main` every time, which was
+  slow with many records in it.
 - *Go to key…* (Ctrl+G) and buttons for the first and last page in the *Data*
   tab.
 - New formats for keys and values: integers with sign, floating point numbers,

@@ -50,6 +50,8 @@ DEFAULT_MAX_DBS = 512
 DEFAULT_MAX_READERS = 126
 DEFAULT_PAGE_SIZE = 500
 MAX_PAGE_BYTES = 64 * 1024 ** 2
+# How much longer than reading the main table to wait before doing it again.
+RESCAN_FACTOR = 30
 MIN_RESTORE_MAP_SIZE = 1024 ** 2
 COPY_CHUNK = 1024 ** 2
 # How much of a copy is written between flushes. All at once at the end, they
@@ -327,6 +329,16 @@ class EnvStats:
     num_readers: int
     max_key_size: int
     tables: list = field(default_factory=list)
+    provisional: bool = False  # A new table could be missing.
+
+
+@dataclass
+class KnownTables:
+    """Names of the tables found the last time the main one was read."""
+
+    file_id: tuple | None
+    names: list
+    valid_until: float
 
 
 # --------------------------------------------------------------------------
@@ -641,6 +653,7 @@ class LmdbManager:
         self.file_id = None
         self._options = {}
         self._stale = False
+        self._known = None  # As ``KnownTables``.
 
     # -- Opening and closing -----------------------------------------------
 
@@ -782,8 +795,30 @@ class LmdbManager:
         with self.read() as txn:
             return self._tables(txn)
 
-    def _tables(self, txn):
-        names = table_names(self.env, txn)
+    def _find_names(self, txn, quick):
+        """Names of the tables, and whether one of them could be missing.
+
+        They are among the records of the main table, which has to be read
+        whole. If ``quick``, that takes a small part of the time at most: in
+        between, the known tables that still exist are enough.
+        """
+        known, start = self._known, time.monotonic()
+        if (quick and known and known.file_id == self.file_id
+                and start < known.valid_until):
+            try:
+                for name in known.names:
+                    open_table(self.env, txn, name)
+                return known.names, True
+            except ManagerError:
+                pass  # One of them has been dropped.
+        names, end = table_names(self.env, txn), time.monotonic()
+        self._known = KnownTables(self.file_id, names,
+                                  end + (end - start) * RESCAN_FACTOR)
+        return names, False
+
+    def _tables(self, txn, names=None):
+        if names is None:
+            names = table_names(self.env, txn)
         result = []
         for name in [None, *names]:
             database = open_table(self.env, txn, name)
@@ -1096,10 +1131,15 @@ class LmdbManager:
             return file_id, 0
         return file_id, self.last_txnid()
 
-    def stats(self):
-        """Statistics of the environment and its tables."""
+    def stats(self, quick=False):
+        """Statistics of the environment and its tables.
+
+        If ``quick``, for the automatic refresh, they may be ``provisional``:
+        without a table that another application has just created.
+        """
         with self.read(self.has_large_values(None)) as txn:
-            tables = self._tables(txn)
+            names, provisional = self._find_names(txn, quick)
+            tables = self._tables(txn, names)
             info, stat = self.env.info(), self.env.stat()
         used = info['last_pgno'] + 1
         # Whatever is neither a table page nor a meta page is free (or is
@@ -1113,7 +1153,8 @@ class LmdbManager:
             last_txnid=info['last_txnid'],
             max_readers=info['max_readers'],
             num_readers=info['num_readers'],
-            max_key_size=self.env.max_key_size(), tables=tables)
+            max_key_size=self.env.max_key_size(), tables=tables,
+            provisional=provisional)
 
     def readers(self):
         """Reader table, as described by LMDB."""

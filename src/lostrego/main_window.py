@@ -201,6 +201,7 @@ class MainWindow(QMainWindow):
         self.arrival = None  # What :meth:`arrive` has to do.
         self.page_cancel = threading.Event()
         self.page_loading = False
+        self.provisional = False  # A new table could be missing.
         self.shown = None  # What the page shown was asked with.
         self.codecs = {}
         self.manual = None
@@ -1060,6 +1061,7 @@ class MainWindow(QMainWindow):
         self.remember_last()
         self.page, self.positions = None, [None]
         self.page_loading, self.shown = False, None
+        self.provisional = False
         self.page_filter, self.codecs = (b'', None), {}
         for page in self.query_pages:
             page.clear_result()
@@ -1084,13 +1086,14 @@ class MainWindow(QMainWindow):
     def refresh(self, quiet=False):
         """Reload the tables and the current page."""
         if self.is_open:
-            self.submit('Read tables', self.manager.stats,
+            self.submit('Read tables', lambda: self.manager.stats(quiet),
                         lambda stats: self.show_tables(stats, quiet),
                         quiet=quiet)
 
     def show_tables(self, stats, quiet=False):
         """Show the table list and the statistics."""
         self.show_stats(stats)
+        self.provisional = stats.provisional
         previous = self.table
         current = self.tree.currentItem()
         marked = current and current.data(0, Qt.ItemDataRole.UserRole)
@@ -1652,6 +1655,9 @@ class MainWindow(QMainWindow):
         if version == self.shown_version:
             if self.change_label.text() == MISSING_FILE:
                 self.change_label.clear()  # The same file is back.
+            if self.provisional:
+                self.submit('Read tables', lambda: self.manager.stats(True),
+                            self.complete_tables, quiet=True)
         elif version[0] is None:
             # Perhaps only for a moment, while it is being replaced.
             self.change_label.setText(MISSING_FILE)
@@ -1659,6 +1665,12 @@ class MainWindow(QMainWindow):
             self.refresh(quiet=True)
         else:
             self.change_label.setText('● The database has changed')
+
+    def complete_tables(self, stats):
+        """Look for the tables that the last refresh could have missed."""
+        if [table.name for table in stats.tables] != list(self.tables):
+            self.show_tables(stats, quiet=True)
+        self.provisional = stats.provisional
 
     # -- Tabs of the queries -----------------------------------------------
 

@@ -2259,3 +2259,34 @@ def test_paste_a_number_in_the_filter(window):
     assert values() == [b'10', b'100']
     window.filter.clear()
     assert len(values()) == 4 and not window.messages
+
+
+def test_new_tables_arrive_later(window, monkeypatch):
+    """A table missed by an automatic refresh is shown without more changes."""
+    app = QApplication.instance()
+    window.monitor.stop()
+    monkeypatch.setattr(core, 'RESCAN_FACTOR', 10 ** 9)
+
+    def watch():
+        window.check_changes()
+        settle(app, window)
+        return [window.tree.topLevelItem(row).text(0)
+                for row in range(window.tree.topLevelItemCount())]
+
+    window.refresh()
+    settle(app, window)
+    window.manager.create_table('new')
+    assert watch() == ['@main', 'people'] and window.provisional
+    assert watch() == ['@main', 'people'] and window.provisional
+    window.manager._known.valid_until = 0
+    page = window.page
+    assert watch() == ['@main', 'new', 'people'] and not window.provisional
+    assert window.table == 'people' and window.page.records == page.records
+    # Nothing else to look for.
+    page = window.page
+    assert len(watch()) == 3 and window.page is page
+    # On request, it is always complete.
+    window.manager.create_table('newer')
+    window.refresh()
+    settle(app, window)
+    assert 'newer' in window.tables and not window.messages
