@@ -345,6 +345,27 @@ long one. *Help* shows a summary of the syntax.
 A query sees a snapshot of the database: changes committed while it runs do
 not affect it.
 
+### Several queries
+
+The button next to the tabs above the editor, or **Ctrl+T**, opens another
+query. Each tab has its own text, result and undo history; the lists on the
+right and the buttons are shared and act on the visible one. Tabs are named
+after the saved query they come from or after the beginning of their text, and
+can be dragged to sort them.
+
+- **Ctrl+PgUp** and **Ctrl+PgDown** go to the previous and the next tab.
+- **Ctrl+W**, or the cross of the tab, closes it. If its text has not been run
+  or saved, it asks before.
+- *Open in a new tab*, in the context menu of *Last queries* and *Saved*, keeps
+  the visible query as it is.
+- *Query*, in the *Actions* of a table, also opens a new tab if the visible
+  query would be lost.
+
+One query runs at a time, marked with ▶. You can go on writing in other tabs
+meanwhile; the result goes to the tab that asked for it, and closing that tab
+cancels the query. Closing the database clears the results, not the texts. The
+tabs are not remembered on quitting: save the queries you want to keep.
+
 ### Colors
 
 Keywords, functions, fields, texts, numbers and comments have different colors,
@@ -425,11 +446,12 @@ UPDATE table SET value[.path] = expression [, ...] [WHERE condition]
 
 INSERT INTO table (key, value[.path] [, ...])
     VALUES (expression [, ...]) [, ...]
+
+EXPLAIN query
 ```
 
 Keywords can be written in upper or lower case, and a final `;` is optional.
-Only one query runs at a time. There are no joins, subqueries or `UNION`, and
-no `INSERT` or `UPDATE`: use the *Data* tab to add and edit.
+Only one query runs at a time. There are no joins, subqueries or `UNION`.
 
 ### Tables and fields
 
@@ -962,6 +984,8 @@ in the original ones:
 | F5 | Refresh |
 | F9, Ctrl+Enter | Run query |
 | Ctrl+S | Save query |
+| Ctrl+T, Ctrl+W | New and close query tab |
+| Ctrl+PgUp, Ctrl+PgDown | Previous and next query tab |
 | Ctrl+G | Go to key |
 | Ctrl+Space | Suggest names |
 | F1 | This manual |

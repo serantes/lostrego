@@ -124,6 +124,17 @@ class ShortcutsDialog(FormDialog):
 
     def __init__(self, shortcuts, defaults, parent=None):
         super().__init__('Keyboard shortcuts', parent)
+        # There are too many actions for a small screen.
+        panel, area = QWidget(), QScrollArea()
+        self.layout().removeItem(self.form)
+        self.form.setParent(None)
+        panel.setLayout(self.form)
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.Shape.NoFrame)
+        area.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        area.setWidget(panel)
+        self.layout().insertWidget(0, area)
         self.defaults = defaults
         self.labels, self.edits = {}, {}
         for name, (label, texts) in shortcuts.items():
@@ -140,6 +151,7 @@ class ShortcutsDialog(FormDialog):
         self.buttons.addButton(
             QDialogButtonBox.StandardButton.RestoreDefaults
         ).clicked.connect(lambda: self.set_values(self.defaults))
+        self.resize(600, 560)
 
     def set_values(self, shortcuts):
         """Show the given shortcuts."""

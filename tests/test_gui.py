@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 
+import lmdb
 import pytest
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtGui import QKeySequence, QTextCursor
@@ -21,6 +22,7 @@ from PySide6.QtWidgets import (
 
 from lostrego import (
     __version__,
+    changes,
     core,
     dialogs,
     importing,
@@ -800,7 +802,7 @@ def test_saved_queries(window, monkeypatch):
     assert window.saved_queries()['zz last'] == 'SELECT 2 FROM people'
 
     window.delete_saved_button.click()
-    assert listed() == ['Zeta, "ñ"'] and window.saved_name == ''
+    assert listed() == ['Zeta, "ñ"'] and window.query_page.saved_name == ''
     # It survives a restart.
     window.settings.sync()
     window.settings = QSettings(window.settings.fileName(),
@@ -1788,3 +1790,171 @@ def test_readers(window, monkeypatch):
     dialog.show_usage(usage)
     assert dialog.model.rows[0][6:9] == ['1', '0 s', '5']
     assert dialogs.format_seconds(7265) == '2 h 1 min'
+
+
+def test_query_tabs(window, monkeypatch):
+    """Each tab has its own query, result and message."""
+    app = QApplication.instance()
+    window.tabs.setCurrentIndex(1)
+    bar, asked = window.query_bar, []
+    monkeypatch.setattr(MainWindow, 'confirm',
+                        lambda *args: asked.append(args[2]))  # That is, no.
+
+    def state():
+        assert len(window.query_pages) == bar.count()
+        assert window.query_edits.currentWidget() is window.query_edit
+        assert window.query_views.currentWidget() is window.query_view
+        return (window.query_edit.toPlainText(), len(window.query_model.rows),
+                window.query_label.text().partition(' ')[0])
+
+    def press(key, modifier=Qt.KeyboardModifier.ControlModifier):
+        QTest.keyClick(window.query_edit, key, modifier)
+        app.processEvents()
+
+    assert bar.count() == 1 and not bar.tabsClosable()
+    assert bar.tabText(0) == 'New query'
+    window.query_edit.setPlainText('SELECT key FROM people LIMIT 3')
+    window.run_query()
+    settle(app, window)
+    press(Qt.Key.Key_T)
+    assert bar.count() == 2 and state() == ('', 0, '')
+    assert not window.export_button.isEnabled()
+    window.query_edit.setPlainText('SELECT  &\nfrom')
+    assert bar.tabText(1) == 'SELECT && from'
+    window.run_query()
+    assert state() == ('SELECT  &\nfrom', 0, 'Cannot')
+    press(Qt.Key.Key_PageUp)
+    assert state() == ('SELECT key FROM people LIMIT 3', 3, '3')
+    assert bar.tabText(0) == 'SELECT key FROM people L…'
+    assert window.export_button.isEnabled()
+    press(Qt.Key.Key_PageUp)
+    assert bar.currentIndex() == 1
+    bar.moveTab(1, 0)
+    assert bar.currentIndex() == 0 and state()[2] == 'Cannot'
+
+    # It has not been run, so it would be lost.
+    press(Qt.Key.Key_W)
+    assert bar.count() == 2 and 'SELECT  &' in asked.pop()
+    window.query_edit.clear()
+    press(Qt.Key.Key_W)
+    assert bar.count() == 1 and state()[1:] == (3, '3') and not asked
+    press(Qt.Key.Key_W)
+    assert bar.count() == 1
+
+    # The results leave with the database, but not the queries.
+    window.new_query()
+    window.query_edit.setPlainText('draft')
+    window.close_database()
+    settle(app, window)
+    assert state() == ('draft', 0, '')
+    window.move_query(1)
+    assert state() == ('SELECT key FROM people LIMIT 3', 0, '')
+    assert window.result is None
+
+
+def test_results_go_to_their_tab(window, monkeypatch):
+    """Changing or closing the tab while the query is running."""
+    app = QApplication.instance()
+    execute, go = query_language.execute, threading.Event()
+
+    def slow(manager, query, codecs, cancel):
+        go.wait(10)
+        if cancel.is_set():
+            raise core.CancelledError('Query cancelled')
+        return execute(manager, query, codecs, cancel)
+
+    monkeypatch.setattr(query_language, 'execute', slow)
+    first = window.query_page
+    first.edit.setPlainText('SELECT key FROM people')
+    window.run_query()
+    assert window.query_bar.tabText(0).startswith('▶')
+    window.new_query()
+    second = window.query_page
+    assert not window.run_button.isEnabled()
+    go.set()
+    settle(app, window)
+    assert len(first.model.rows) == 25 and second.result is None
+    assert window.query_label.text() == ''
+    assert not window.query_bar.tabText(0).startswith('▶')
+    go.clear()
+    second.edit.setPlainText('SELECT size FROM people')
+    window.run_query()
+    window.close_query(1)
+    assert window.cancel.is_set() and window.query_page is first
+    go.set()
+    settle(app, window)
+    assert window.query_label.text().startswith('25 rows')
+    assert window.running_page is None and window.run_button.isEnabled()
+
+    # What has to be confirmed is shown first.
+    shown = []
+    monkeypatch.setattr(MainWindow, 'confirm', lambda *_: shown.append(
+        window.query_page) or True)
+    first.edit.setPlainText("DELETE FROM people WHERE key = 'p:001'")
+    window.run_query()
+    window.new_query()
+    settle(app, window)
+    assert shown == [first] and window.tables['people'].entries == 24
+    assert first.message == '1 records deleted' and not window.messages
+
+
+def test_lists_and_tabs(window):
+    """The lists put their queries in the visible tab or in a new one."""
+    app = QApplication.instance()
+    window.store_saved({'mine': 'SELECT size FROM people'}, 'mine')
+    window.query_edit.setPlainText('draft')
+    window.open_in_tab(window.saved_list, window.use_saved)
+    assert window.query_bar.tabText(1) == 'mine'
+    assert window.query_pages[0].text() == 'draft'
+    window.rename_saved('mine', 'other')
+    assert window.query_bar.tabText(1) == 'other'
+    # This one is saved, so the query of the table takes its place.
+    window.query_table()
+    settle(app, window)
+    assert len(window.query_pages) == 2 and len(window.result.rows) == 25
+    window.query_edit.setPlainText('another draft')
+    window.query_table()
+    settle(app, window)
+    assert [page.text() for page in window.query_pages][:2] == [
+        'draft', 'another draft'] and len(window.query_pages) == 3
+    # The suggestions work in every tab, and leave with it.
+    window.tabs.setCurrentIndex(1)
+    edit = window.query_edit
+    edit.setPlainText('SELECT * FROM peo')
+    edit.moveCursor(QTextCursor.MoveOperation.End)
+    QTest.keyClick(edit, Qt.Key.Key_Space, Qt.KeyboardModifier.ControlModifier)
+    assert edit.popup.isVisible()
+    window.move_query(1)
+    assert not edit.popup.isVisible()
+    assert not window.messages
+
+
+def test_shortcuts_fit_in_a_small_screen(window):
+    """The dialog scrolls instead of growing with the actions."""
+    dialog = ShortcutsDialog(
+        {name: (action.text(), window.shortcut_texts(action))
+         for name, action in window.shortcut_actions.items()},
+        window.default_shortcuts, window)
+    dialog.show()
+    QApplication.processEvents()
+    assert dialog.height() <= 600
+    first = dialog.edits[next(iter(dialog.edits))][1]
+    right = first.mapTo(dialog, first.rect().topRight()).x()
+    assert right < dialog.width()
+    assert dialog.values()['new_query'] == ['Ctrl+T', '']
+    dialog.close()
+
+
+def test_full_database_in_a_tab(window, monkeypatch):
+    """The tab does not stay running if the map is not grown."""
+    def full(*_):
+        raise lmdb.MapFullError('full')
+
+    monkeypatch.setattr(changes, 'execute_insert', full)
+    monkeypatch.setattr(MainWindow, 'confirm', lambda *_: False)
+    window.query_edit.setPlainText(
+        "INSERT INTO people (key, value) VALUES ('a', 'b')")
+    window.run_query()
+    settle(QApplication.instance(), window)
+    assert window.query_label.text() == 'The database is full'
+    assert not window.query_bar.tabText(0).startswith('▶')

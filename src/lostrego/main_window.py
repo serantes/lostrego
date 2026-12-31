@@ -34,7 +34,9 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSplitter,
+    QStackedWidget,
     QStyle,
+    QTabBar,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -72,8 +74,8 @@ from .dialogs import (
     SourceDialog,
     TableDialog,
 )
-from .editor import QueryEdit
 from .help import ManualWindow, about_text
+from .query_page import QueryPage
 from .widgets import (
     GridModel,
     format_size,
@@ -200,11 +202,9 @@ class MainWindow(QMainWindow):
         self.page_cancel = threading.Event()
         self.page_loading = False
         self.codecs = {}
-        self.result = None
         self.manual = None
         self.members = {}  # Names in the JSON of each table, to suggest.
         self.members_asked = set()
-        self.saved_name = ''  # Saved query put in the editor.
 
         self.setWindowTitle(WINDOW_TITLE)
         self.resize(1180, 720)
@@ -415,12 +415,29 @@ class MainWindow(QMainWindow):
         tab = QWidget()
         layout = QVBoxLayout(tab)
         splitter = QSplitter(Qt.Orientation.Vertical)
-        self.query_edit = QueryEdit(self.suggest)
-        self.query_edit.setPlaceholderText(
-            "SELECT key, value.name FROM people WHERE key PREFIX 'p:' "
-            'LIMIT 50')
+        self.query_pages, self.running_page = [], None
+        self.query_bar = QTabBar()
+        self.query_bar.setExpanding(False)
+        self.query_bar.setMovable(True)
+        self.query_bar.setDrawBase(False)
+        self.query_bar.tabMoved.connect(
+            lambda start, end: self.query_pages.insert(
+                end, self.query_pages.pop(start)))
+        self.query_bar.tabCloseRequested.connect(self.close_query)
+        self.query_bar.currentChanged.connect(self.query_changed)
+        self.new_query_button = make_icon_button(
+            'tab-new', QStyle.StandardPixmap.SP_FileIcon, 'New query tab',
+            self.new_query)
+        row = QHBoxLayout()
+        row.addWidget(self.query_bar)
+        row.addWidget(self.new_query_button)
+        row.addStretch()
+        layout.addLayout(row)
+        # Each tab has its own editor and result; the rest is shared.
+        self.query_edits, self.query_views = (QStackedWidget(),
+                                              QStackedWidget())
         upper = QSplitter(Qt.Orientation.Horizontal)
-        upper.addWidget(self.query_edit)
+        upper.addWidget(self.query_edits)
         lists = QTabWidget()
         lists.addTab(self.build_query_history(), 'Last queries')
         lists.addTab(self.build_saved_queries(), 'Saved')
@@ -451,17 +468,12 @@ class MainWindow(QMainWindow):
             row.addWidget(button)
         row.addWidget(self.query_label, 1)
         lower_layout.addLayout(row)
-        self.query_model = GridModel(self)
-        self.query_view = make_grid(self.query_model)
-        self.add_copy_menu(self.query_view, self.fill_result_menu)
-        self.query_view.doubleClicked.connect(lambda _: self.view_row())
-        self.query_view.selectionModel().selectionChanged.connect(
-            lambda *_: self.update_state())
-        lower_layout.addWidget(self.query_view)
+        lower_layout.addWidget(self.query_views)
         splitter.addWidget(lower)
         splitter.setSizes([180, 420])
         self.splitters['query'] = splitter
-        layout.addWidget(splitter)
+        layout.addWidget(splitter, 1)
+        self.new_query()
         return tab
 
     def build_query_history(self):
@@ -486,6 +498,9 @@ class MainWindow(QMainWindow):
         column.addWidget(self.forget_button)
         column.addWidget(self.forget_all_button)
         column.addStretch()
+        self.add_list_action(self.query_list, 'Open in a new tab',
+                             lambda: self.open_in_tab(self.query_list,
+                                                      self.use_query))
         self.add_list_action(self.query_list, 'Remove from list',
                              self.forget_queries, Qt.Key.Key_Delete)
         self.query_list.itemSelectionChanged.connect(
@@ -497,10 +512,11 @@ class MainWindow(QMainWindow):
         return panel
 
     @staticmethod
-    def add_list_action(view, text, slot, key):
+    def add_list_action(view, text, slot, key=None):
         """Add an action to the context menu of a list."""
         action = QAction(text, view)
-        action.setShortcut(QKeySequence(key))
+        if key is not None:
+            action.setShortcut(QKeySequence(key))
         action.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
         action.triggered.connect(lambda _=False: slot())
         view.addAction(action)
@@ -528,6 +544,9 @@ class MainWindow(QMainWindow):
                        self.delete_saved_button):
             column.addWidget(button)
         column.addStretch()
+        self.add_list_action(self.saved_list, 'Open in a new tab',
+                             lambda: self.open_in_tab(self.saved_list,
+                                                      self.use_saved))
         self.add_list_action(self.saved_list, 'Edit…', self.edit_saved,
                              Qt.Key.Key_F2)
         self.add_list_action(self.saved_list, 'Delete', self.delete_saved,
@@ -621,11 +640,25 @@ class MainWindow(QMainWindow):
             # Attached to its tab, it only works while the tab is visible.
             button.parentWidget().addAction(action)
             self.shortcut_actions[name] = action
-        action = QAction('Suggest names', self.query_edit)
+        for name, text, keys, slot in (
+                ('new_query', 'New query tab', 'Ctrl+T', self.new_query),
+                ('close_query', 'Close query tab', 'Ctrl+W',
+                 lambda: self.close_query(self.query_bar.currentIndex())),
+                ('previous_query', 'Previous query tab', 'Ctrl+PgUp',
+                 lambda: self.move_query(-1)),
+                ('next_query', 'Next query tab', 'Ctrl+PgDown',
+                 lambda: self.move_query(1))):
+            action = QAction(text, self)
+            action.setShortcut(keys)
+            action.triggered.connect(lambda _=False, slot=slot: slot())
+            self.run_button.parentWidget().addAction(action)
+            self.shortcut_actions[name] = action
+        action = QAction('Suggest names', self)
         action.setShortcut('Ctrl+Space')
         action.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
         action.triggered.connect(lambda _=False: self.query_edit.suggest())
-        self.query_edit.addAction(action)
+        for page in self.query_pages:
+            page.edit.addAction(action)
         self.shortcut_actions['suggest'] = action
         self.default_shortcuts = {
             name: self.shortcut_texts(action)
@@ -811,6 +844,7 @@ class MainWindow(QMainWindow):
         self.run_button.setEnabled(ready)
         self.cancel_button.setEnabled(
             any(job.title == 'Query' for job in self.pending))
+        self.update_query_titles()
         self.view_button.setEnabled(
             bool(self.result)
             and len(self.query_view.selectionModel().selectedRows()) == 1)
@@ -1008,6 +1042,7 @@ class MainWindow(QMainWindow):
 
     def reset(self):
         """Forget everything about the open database."""
+        self.running_page = None
         self.generation += 1
         self.page_cancel.set()
         self.is_open, self.readonly = False, False
@@ -1016,16 +1051,15 @@ class MainWindow(QMainWindow):
         self.page, self.positions = None, [None]
         self.page_loading = False
         self.page_filter, self.codecs = (b'', None), {}
-        self.result = None
+        for page in self.query_pages:
+            page.clear_result()
         self.members, self.members_asked = {}, set()
-        self.query_edit.hide_popup()
         self.shown_version = None
         # While it is emptied, the tree would select the remaining tables.
         self.tree.blockSignals(True)
         self.tree.clear()
         self.tree.blockSignals(False)
         self.data_model.load([], [])
-        self.query_model.load([], [])
         self.stats_table.setRowCount(0)
         for label in (*self.stats_labels.values(),):
             label.setText('—')
@@ -1605,12 +1639,137 @@ class MainWindow(QMainWindow):
         else:
             self.change_label.setText('● The database has changed')
 
+    # -- Tabs of the queries -----------------------------------------------
+
+    @property
+    def query_page(self):
+        """Visible query."""
+        return self.query_pages[max(0, self.query_bar.currentIndex())]
+
+    @property
+    def query_edit(self):
+        """Editor of the visible query."""
+        return self.query_page.edit
+
+    @property
+    def query_view(self):
+        """Table with the result of the visible query."""
+        return self.query_page.view
+
+    @property
+    def query_model(self):
+        """Texts of the result of the visible query."""
+        return self.query_page.model
+
+    @property
+    def result(self):
+        """Result of the visible query."""
+        return self.query_page.result
+
+    def new_query(self):
+        """Open an empty query in another tab."""
+        page = QueryPage(self.suggest)
+        self.add_copy_menu(page.view, self.fill_result_menu)
+        page.view.doubleClicked.connect(lambda _: self.view_row())
+        page.view.selectionModel().selectionChanged.connect(
+            lambda *_: self.update_state())
+        page.edit.textChanged.connect(self.update_query_titles)
+        if self.query_pages:  # Those of the first one do not exist yet.
+            page.edit.addAction(self.shortcut_actions['suggest'])
+        self.query_edits.addWidget(page.edit)
+        self.query_views.addWidget(page.view)
+        self.query_pages.append(page)
+        self.query_bar.setCurrentIndex(self.query_bar.addTab(page.title()))
+        self.query_bar.setTabsClosable(len(self.query_pages) > 1)
+        page.edit.setFocus()
+
+    def query_changed(self, _=None):
+        """Show the query of the chosen tab."""
+        for page in self.query_pages:
+            page.edit.hide_popup()
+        page = self.query_page
+        self.query_edits.setCurrentWidget(page.edit)
+        self.query_views.setCurrentWidget(page.view)
+        self.query_label.setText(page.message)
+        if len(self.query_pages) > 1:
+            self.update_state()
+
+    def show_query(self, page):
+        """Bring a query to the front."""
+        self.tabs.setCurrentIndex(1)
+        self.query_bar.setCurrentIndex(self.query_pages.index(page))
+
+    def move_query(self, step):
+        """Go to the next tab, or to the previous one, around the ends."""
+        self.query_bar.setCurrentIndex(
+            (self.query_bar.currentIndex() + step) % len(self.query_pages))
+        self.query_edit.setFocus()
+
+    def close_query(self, index):
+        """Close a tab; there is always one left."""
+        if len(self.query_pages) < 2:
+            return
+        page = self.query_pages[index]
+        if self.is_unsaved(page) and not self.confirm(
+                'Close query', 'This query has not been run or saved, so it '
+                f'will be lost:\n\n{changes.shorten(page.text())}\n\n'
+                'Close it?'):
+            return
+        if page is self.running_page:
+            self.cancel.set()
+        del self.query_pages[index]
+        self.query_bar.removeTab(index)
+        self.query_bar.setTabsClosable(len(self.query_pages) > 1)
+        self.query_edits.removeWidget(page.edit)
+        self.query_views.removeWidget(page.view)
+        page.delete()
+        self.query_changed()
+        self.update_state()
+
+    def is_unsaved(self, page):
+        """Tell whether the text of a query is nowhere else."""
+        text = page.text().strip()
+        return bool(text) and text not in self.recent_queries() and (
+            text not in (str(saved).strip() for saved
+                         in self.saved_queries().values()))
+
+    def update_query_titles(self):
+        """Name the tabs after their queries."""
+        for index, page in enumerate(self.query_pages):
+            if index < self.query_bar.count():
+                title = page.title().replace('&', '&&')
+                if page is self.running_page:
+                    title = f'▶ {title}'
+                if title != self.query_bar.tabText(index):
+                    self.query_bar.setTabText(index, title)
+                self.query_bar.setTabToolTip(
+                    index, plain_tooltip(page.text()[:1000]))
+
+    def open_in_tab(self, view, use):
+        """Put the current query of a list in another tab."""
+        item = view.currentItem()
+        if item is not None:
+            view.setCurrentItem(item)  # Only that one.
+            if self.query_edit.toPlainText().strip():
+                self.new_query()
+            use(item)
+
+    def set_message(self, page, text):
+        """Show a text next to the buttons while a query is visible."""
+        page.message = text
+        if page is self.query_page:
+            self.query_label.setText(text)
+
     # -- Queries -----------------------------------------------------------
 
     def query_table(self):
         """Prepare a query on the selected table."""
         name = (core.MAIN_LABEL if self.table is None
                 else f'"{self.table}"')
+        if self.running_page is self.query_page or self.is_unsaved(
+                self.query_page):
+            self.new_query()
+        self.query_page.saved_name = ''
         self.query_edit.setPlainText(f'SELECT * FROM {name} LIMIT 100')
         self.tabs.setCurrentIndex(1)
         self.run_query()
@@ -1643,7 +1802,7 @@ class MainWindow(QMainWindow):
         """Put a query from the list in the editor, without running it."""
         if len(self.query_list.selectedItems()) > 1:
             return  # Selecting several, to remove them.
-        self.saved_name = ''
+        self.query_page.saved_name = ''
         self.put_query(item.data(Qt.ItemDataRole.UserRole))
 
     def put_query(self, text):
@@ -1653,6 +1812,7 @@ class MainWindow(QMainWindow):
             cursor = self.query_edit.textCursor()
             cursor.select(QTextCursor.SelectionType.Document)
             cursor.insertText(text)
+        self.update_query_titles()
 
     def forget_queries(self):
         """Remove the selected queries from the list."""
@@ -1704,12 +1864,12 @@ class MainWindow(QMainWindow):
 
     def use_saved(self, item):
         """Put a saved query in the editor, without running it."""
-        self.saved_name = item.text()
+        self.query_page.saved_name = item.text()
         self.put_query(self.saved_queries().get(item.text(), ''))
 
     def save_query(self):
         """Save the query in the editor, new or replacing another."""
-        dialog = SavedQueryDialog('Save query', self.saved_name,
+        dialog = SavedQueryDialog('Save query', self.query_page.saved_name,
                                   self.query_edit.toPlainText(), parent=self)
         if not dialog.exec():
             return
@@ -1723,7 +1883,8 @@ class MainWindow(QMainWindow):
                     f'"{existing}". Replace it?'):
                 return
             del queries[existing]
-        self.saved_name = name
+        self.query_page.saved_name = name
+        self.update_query_titles()
         self.store_saved(queries | {name: text}, name)
 
     def new_saved(self):
@@ -1747,8 +1908,7 @@ class MainWindow(QMainWindow):
                                   self)
         if dialog.exec():
             name, new_text = dialog.values()
-            if self.saved_name == old:
-                self.saved_name = name
+            self.rename_saved(old, name)
             self.store_saved(queries | {name: new_text}, name)
 
     def delete_saved(self):
@@ -1759,9 +1919,15 @@ class MainWindow(QMainWindow):
             return
         name, queries = item.text(), self.saved_queries()
         queries.pop(name, None)
-        if self.saved_name == name:
-            self.saved_name = ''
+        self.rename_saved(name, '')
         self.store_saved(queries)
+
+    def rename_saved(self, old, name):
+        """Update the tabs that come from a saved query."""
+        for page in self.query_pages:
+            if page.saved_name == old:
+                page.saved_name = name
+        self.update_query_titles()
 
     def suggest(self, context):
         """Names that can go at a position of the query."""
@@ -1794,84 +1960,97 @@ class MainWindow(QMainWindow):
                 self.manager, table, codec), done, quiet=True)
         return members
 
+    def submit_query(self, page, work, done, always=False):
+        """Queue a query.
+
+        Args:
+            page: Tab it belongs to, even if another one is visible later.
+            work: Function for the worker thread.
+            done: Function that receives its result.
+            always: Call ``done`` even if the tab has been closed.
+        """
+        def finished(result):
+            self.running_page = None
+            if always or page in self.query_pages:
+                done(result)
+
+        def failed(error):
+            self.running_page = None
+            self.update_query_titles()
+            if isinstance(error, lmdb.MapFullError):
+                self.set_message(page, 'The database is full')
+                return False
+            self.set_message(page, str(error))
+            return True
+
+        self.running_page = page
+        self.submit('Query', work, finished, failed)
+
     def run_query(self):
         """Run the typed query."""
-        self.query_edit.hide_popup()
+        page = self.query_page
+        page.edit.hide_popup()
         try:
-            query = query_language.parse(self.query_edit.toPlainText())
+            query = query_language.parse(page.text())
         except query_language.QueryError as exc:
-            self.query_label.setText(str(exc))
+            self.set_message(page, str(exc))
             return
-        self.remember_query(self.query_edit.toPlainText())
+        self.remember_query(page.text())
         if self.readonly and query.action not in ('select', 'explain'):
-            self.query_label.setText('The database is open read-only')
+            self.set_message(page, 'The database is open read-only')
             return
         codecs = self.codecs.get(query.table, ('auto', 'auto'))
         self.cancel.clear()
-        self.query_label.setText('Running…')
+        self.set_message(page, 'Running…')
         start = time.monotonic()
-        if query.action == 'delete':
-            self.submit('Query', lambda: query_language.execute_delete(
-                self.manager, query, codecs, self.cancel, dry_run=True),
-                lambda count: self.confirm_delete(query, codecs, count),
-                self.query_failed)
-            return
-        if query.action == 'update':
-            self.submit('Query', lambda: changes.preview_update(
-                self.manager, query, codecs, self.cancel),
-                lambda preview: self.confirm_update(query, codecs, preview),
-                self.query_failed)
-            return
-        if query.action == 'insert':
-            self.submit('Query', lambda: changes.execute_insert(
-                self.manager, query, codecs, self.cancel),
-                lambda count: self.changed('INSERT', count, 'added'),
-                self.query_failed)
-            return
 
-        if query.action == 'explain':
-            def explain():
-                result = explaining.explain(self.manager, query.explained,
-                                            codecs, self.cancel)
-                return result, format_result(result, self.cancel)
-
-            self.submit('Query', explain, self.show_plan, self.query_failed)
-            return
-
-        def work():
+        def select():
             result = query_language.execute(self.manager, query, codecs,
                                             self.cancel)
             elapsed = time.monotonic() - start
             return result, format_result(result, self.cancel), elapsed
 
-        self.submit('Query', work, lambda shown: self.show_result(*shown),
-                    self.query_failed)
+        def explain():
+            result = explaining.explain(self.manager, query.explained, codecs,
+                                        self.cancel)
+            return result, format_result(result, self.cancel)
 
-    def query_failed(self, error):
-        """Show the error next to the query."""
-        if isinstance(error, lmdb.MapFullError):
-            return False
-        self.query_label.setText(str(error))
-        return True
+        if query.action == 'delete':
+            self.submit_query(page, lambda: query_language.execute_delete(
+                self.manager, query, codecs, self.cancel, dry_run=True),
+                lambda count: self.confirm_delete(page, query, codecs, count))
+        elif query.action == 'update':
+            self.submit_query(page, lambda: changes.preview_update(
+                self.manager, query, codecs, self.cancel),
+                lambda preview: self.confirm_update(page, query, codecs,
+                                                    preview))
+        elif query.action == 'insert':
+            self.submit_query(page, lambda: changes.execute_insert(
+                self.manager, query, codecs, self.cancel),
+                lambda count: self.changed(page, 'INSERT', count, 'added'),
+                always=True)
+        elif query.action == 'explain':
+            self.submit_query(page, explain,
+                              lambda shown: self.show_plan(page, *shown))
+        else:
+            self.submit_query(page, select,
+                              lambda shown: self.show_result(page, *shown))
 
-    def show_result(self, result, rows, elapsed):
+    def show_result(self, page, result, rows, elapsed):
         """Show the result of a query and its texts."""
-        self.result = result
-        self.query_model.load(result.columns, rows)
+        page.show_result(result, rows)
         text = (f'{len(result.rows)} rows · {result.scanned} records '
                 f'read · {elapsed * 1000:.0f} ms')
         if not (result.ranged or result.counted):
             text += ' · not narrowed by key'
         if result.truncated:
             text += ' · there are more; add LIMIT to see them'
-        self.query_label.setText(text)
+        self.set_message(page, text)
 
-    def show_plan(self, shown):
+    def show_plan(self, page, result, rows):
         """Show how a query would be run."""
-        self.result, rows = shown
-        self.query_model.load(self.result.columns, rows)
-        self.query_label.setText('This is the plan; the query has not been '
-                                 'run')
+        page.show_result(result, rows)
+        self.set_message(page, 'This is the plan; the query has not been run')
 
     def view_row(self):
         """Show the fields of the selected row, without editing them."""
@@ -1880,31 +2059,35 @@ class MainWindow(QMainWindow):
         row = self.query_view.selectionModel().selectedRows()[0].row()
         RowDialog(self.result.columns, self.result.rows[row], self).exec()
 
-    def confirm_delete(self, query, codecs, count):
+    def confirm_delete(self, page, query, codecs, count):
         """Confirm a DELETE showing the number of affected records."""
         if query.where is None:
             label = core.MAIN_LABEL if query.table is None else query.table
-            self.query_label.setText(f'{count} records in the table')
+            self.set_message(page, f'{count} records in the table')
             text = (f'There is no WHERE: every record in "{label}" '
                     f'({count}) will be deleted for all applications, '
                     'including any added before you confirm. Continue?')
         else:
-            self.query_label.setText(f'{count} records match the condition')
+            self.set_message(page, f'{count} records match the condition')
             text = (f'Delete {count} records?\n\nIf another application '
                     'writes before you confirm, the condition will be '
                     'applied to the data as it is at that moment.')
-        if count and self.confirm('DELETE', text):
-            self.submit('Query', lambda: query_language.execute_delete(
-                self.manager, query, codecs, self.cancel),
-                lambda count: self.changed('DELETE', count, 'deleted'),
-                self.query_failed)
-
-    def confirm_update(self, query, codecs, preview):
-        """Confirm an UPDATE showing its extent and the first change."""
-        count = preview.count
-        self.query_label.setText(f'{count} records would change')
         if not count:
             return
+        self.show_query(page)  # Another one may be visible now.
+        if self.confirm('DELETE', text):
+            self.submit_query(page, lambda: query_language.execute_delete(
+                self.manager, query, codecs, self.cancel),
+                lambda count: self.changed(page, 'DELETE', count, 'deleted'),
+                always=True)
+
+    def confirm_update(self, page, query, codecs, preview):
+        """Confirm an UPDATE showing its extent and the first change."""
+        count = preview.count
+        self.set_message(page, f'{count} records would change')
+        if not count:
+            return
+        self.show_query(page)
         where = '' if query.where else ('There is no WHERE: it applies to '
                                         'the whole table.\n\n')
         key, old, new = map(changes.shorten,
@@ -1914,14 +2097,14 @@ class MainWindow(QMainWindow):
                 f'First one: {key}\nBefore: {old}\nAfter: {new}\n\n'
                 'If another application writes before you confirm, it will '
                 'be applied to the data as it is at that moment.')):
-            self.submit('Query', lambda: changes.execute_update(
+            self.submit_query(page, lambda: changes.execute_update(
                 self.manager, query, codecs, self.cancel),
-                lambda count: self.changed('UPDATE', count, 'changed'),
-                self.query_failed)
+                lambda count: self.changed(page, 'UPDATE', count, 'changed'),
+                always=True)
 
-    def changed(self, action, count, done):
+    def changed(self, page, action, count, done):
         """A query that modifies data has finished."""
-        self.query_label.setText(f'{count} records {done}')
+        self.set_message(page, f'{count} records {done}')
         self.write_log(f'{action}: {count} records')
         self.refresh()
 
