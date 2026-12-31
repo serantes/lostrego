@@ -32,6 +32,8 @@
   not copy the large values they do not use.
 - Several queries can be open in tabs, each with its own result. The tabs are
   remembered on quitting.
+- The queries of the lists are put in the editor with a double click, not with
+  a single one, and it asks before replacing another query.
 - *Readers* shows the program, the user, the access and the command of every
   process that has the database open, how long it has been reading and which
   one keeps the oldest version.

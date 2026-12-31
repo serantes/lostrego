@@ -477,6 +477,9 @@ def test_query_history(window, monkeypatch):
 
     window.query_edit.setPlainText('draft')
     click(2)
+    assert window.query_edit.toPlainText() == 'draft'  # Only selected.
+    QTest.mouseDClick(view.viewport(), Qt.MouseButton.LeftButton,
+                      pos=view.visualItemRect(view.item(2)).center())
     assert window.query_edit.toPlainText() == others[0]
     assert window.recent_queries() == expected  # Not run yet.
     window.query_edit.undo()
@@ -1342,11 +1345,14 @@ def test_layout_is_remembered(window):
     window.tabs.setCurrentIndex(1)
     window.resize(780, 610)
     app.processEvents()
-    for name, first in (('tables', 230), ('query', 260), ('lists', 300)):
+    # With 230 for the tables, the rest may not fit: what it needs depends on
+    # the open database.
+    for name, first in (('tables', 186), ('query', 260), ('lists', 300)):
         splitter = window.splitters[name]
         splitter.setSizes([first, sum(splitter.sizes()) - first])
     expected, settings = layout(window), window.settings
     assert expected[0] == (780, 610)
+    assert expected[1]['tables'][0] == 186
     assert expected[1]['query'][0] == 260
     window.close()
     # In the first one the Query tab is never shown.
@@ -2005,3 +2011,55 @@ def test_query_tabs_are_remembered(window):
     settings.setValue('clear_queries', True)
     other.close()
     assert not settings.contains('query_tabs')
+
+
+@pytest.mark.parametrize('name', ['query_list', 'saved_list'])
+def test_queries_need_a_double_click(window, monkeypatch, name):
+    """A click only selects, and replacing a query has to be confirmed."""
+    app = QApplication.instance()
+    window.tabs.setCurrentIndex(1)
+    window.remember_query('SELECT 1')
+    window.store_saved({'mine': 'SELECT 1'})
+    view, asked, answers = getattr(window, name), [], []
+    if name == 'saved_list':
+        tabs = view.parentWidget().parentWidget().parentWidget()
+        tabs.setCurrentIndex(1)
+    app.processEvents()
+    monkeypatch.setattr(MainWindow, 'confirm', lambda *args: asked.append(
+        args[2]) or answers.pop())
+    saved_name = 'mine' if name == 'saved_list' else ''
+    place = view.visualItemRect(view.item(0)).center()
+    left = Qt.MouseButton.LeftButton
+
+    def double_click():
+        QTest.mouseClick(view.viewport(), left, pos=place)
+        QTest.mouseDClick(view.viewport(), left, pos=place)
+        return window.query_page.text(), window.query_page.saved_name
+
+    QTest.mouseClick(view.viewport(), left, pos=place)
+    assert view.currentRow() == 0 and window.query_page.text() == ''
+    # Nothing to lose: an empty tab, and later the same query.
+    assert double_click() == ('SELECT 1', saved_name)
+    assert double_click() == ('SELECT 1', saved_name) and not asked
+
+    window.query_page.saved_name = 'other'
+    window.query_edit.setPlainText('draft')
+    answers[:] = [False]
+    assert double_click() == ('draft', 'other')
+    assert len(asked) == 1 and 'draft' in asked[0]
+    answers[:] = [True]
+    assert double_click() == ('SELECT 1', saved_name)
+    window.query_edit.undo()
+    assert window.query_page.text() == 'draft'
+
+    # Enter works too, and a new tab has nothing to replace.
+    for key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+        window.query_edit.setPlainText('draft')
+        answers[:] = [True]
+        view.setFocus()
+        QTest.keyClick(view, key)
+        assert window.query_page.text() == 'SELECT 1' and not answers
+    window.query_edit.setPlainText('draft')
+    view.actions()[1].trigger()
+    assert [page.text() for page in window.query_pages] == [
+        'draft', 'SELECT 1']

@@ -484,8 +484,8 @@ class MainWindow(QMainWindow):
         self.query_list.setAlternatingRowColors(True)
         self.query_list.setSelectionMode(
             QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.query_list.itemClicked.connect(self.use_query)
-        self.query_list.itemActivated.connect(self.use_query)
+        # Not itemActivated: some desktops emit it with a single click.
+        self.query_list.itemDoubleClicked.connect(self.use_query)
         icons = QStyle.StandardPixmap
         self.forget_button = make_icon_button(
             'edit-delete', icons.SP_DialogCloseButton,
@@ -498,6 +498,10 @@ class MainWindow(QMainWindow):
         column.addWidget(self.forget_button)
         column.addWidget(self.forget_all_button)
         column.addStretch()
+        self.add_list_action(self.query_list, 'Put in the editor',
+                             lambda: self.use_current(self.query_list,
+                                                      self.use_query),
+                             Qt.Key.Key_Return, Qt.Key.Key_Enter)
         self.add_list_action(self.query_list, 'Open in a new tab',
                              lambda: self.open_in_tab(self.query_list,
                                                       self.use_query))
@@ -512,11 +516,10 @@ class MainWindow(QMainWindow):
         return panel
 
     @staticmethod
-    def add_list_action(view, text, slot, key=None):
+    def add_list_action(view, text, slot, *keys):
         """Add an action to the context menu of a list."""
         action = QAction(text, view)
-        if key is not None:
-            action.setShortcut(QKeySequence(key))
+        action.setShortcuts([QKeySequence(key) for key in keys])
         action.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
         action.triggered.connect(lambda _=False: slot())
         view.addAction(action)
@@ -528,8 +531,8 @@ class MainWindow(QMainWindow):
         layout = QHBoxLayout(panel)
         self.saved_list = QListWidget()
         self.saved_list.setAlternatingRowColors(True)
-        self.saved_list.itemClicked.connect(self.use_saved)
-        self.saved_list.itemActivated.connect(self.use_saved)
+        # Not itemActivated: some desktops emit it with a single click.
+        self.saved_list.itemDoubleClicked.connect(self.use_saved)
         icons = QStyle.StandardPixmap
         self.new_saved_button = make_icon_button(
             'document-new', icons.SP_FileIcon, 'New…', self.new_saved)
@@ -544,6 +547,10 @@ class MainWindow(QMainWindow):
                        self.delete_saved_button):
             column.addWidget(button)
         column.addStretch()
+        self.add_list_action(self.saved_list, 'Put in the editor',
+                             lambda: self.use_current(self.saved_list,
+                                                      self.use_saved),
+                             Qt.Key.Key_Return, Qt.Key.Key_Enter)
         self.add_list_action(self.saved_list, 'Open in a new tab',
                              lambda: self.open_in_tab(self.saved_list,
                                                       self.use_saved))
@@ -1832,12 +1839,24 @@ class MainWindow(QMainWindow):
         """Put a query from the list in the editor, without running it."""
         if len(self.query_list.selectedItems()) > 1:
             return  # Selecting several, to remove them.
-        self.query_page.saved_name = ''
         self.put_query(item.data(Qt.ItemDataRole.UserRole))
 
-    def put_query(self, text):
-        """Replace the text of the editor."""
-        if text != self.query_edit.toPlainText():
+    @staticmethod
+    def use_current(view, use):
+        """Put the current query of a list in the editor."""
+        if view.currentItem() is not None:
+            use(view.currentItem())
+
+    def put_query(self, text, saved_name=''):
+        """Replace the text of the editor, after asking if there is one."""
+        current = self.query_edit.toPlainText()
+        if current.strip() and current.strip() != text.strip() and (
+                not self.confirm(
+                    'Replace query', 'There is already a query in this tab:'
+                    f'\n\n{changes.shorten(current)}\n\nReplace it?')):
+            return
+        self.query_page.saved_name = saved_name
+        if text != current:
             # Unlike setPlainText, this can be undone.
             cursor = self.query_edit.textCursor()
             cursor.select(QTextCursor.SelectionType.Document)
@@ -1894,8 +1913,7 @@ class MainWindow(QMainWindow):
 
     def use_saved(self, item):
         """Put a saved query in the editor, without running it."""
-        self.query_page.saved_name = item.text()
-        self.put_query(self.saved_queries().get(item.text(), ''))
+        self.put_query(self.saved_queries().get(item.text(), ''), item.text())
 
     def save_query(self):
         """Save the query in the editor, new or replacing another."""
