@@ -7,7 +7,8 @@ a value that does not fit its format or a repeated key cancel the whole query.
 import copy
 import json
 import math
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
 
 from .core import (
     INT_CODECS,
@@ -39,8 +40,10 @@ from .formats import (
     write_seconds,
 )
 from .query import Result, make_plan, scan
+from .retyping import type_changes
 
 MAX_SHOWN = 60
+MAX_TYPE_CHANGES = 1000  # Different ones that are counted apart.
 # Ways to write JSON, to keep that of each document.
 JSON_STYLES = [
     {'ensure_ascii': ascii, 'indent': indent, 'separators': separators}
@@ -51,12 +54,24 @@ JSON_STYLES = [
 
 @dataclass
 class Preview:
-    """What an UPDATE would do: number of records and the first change."""
+    """What an UPDATE would do: number of records and the first change.
+
+    ``retyped`` is the number of records where the type of something changes,
+    and ``types`` has how many there are for each change of type.
+    """
 
     count: int = 0
     key: object = None
     old: object = None
     new: object = None
+    retyped: int = 0
+    types: Counter = field(default_factory=Counter)
+
+    def add_types(self, found):
+        """Count the changes of type of a record."""
+        self.retyped += bool(found)
+        self.types.update(change for change in found if change in self.types
+                          or len(self.types) < MAX_TYPE_CHANGES)
 
 
 def shorten(value):
@@ -200,12 +215,13 @@ def update_document(writer, raw, codec, document, changes):
 # -- UPDATE ----------------------------------------------------------------
 
 def changed_records(env, txn, query, codecs, cancel):
-    """Yield the key, the old value and the new one of what changes."""
+    """Yield what changes: key, old value, new one and its format."""
     writer, nodes = DocumentWriter(), query.rows[0]
     whole = query.targets == ['value']
     for row in scan(env, txn, query, codecs, Result([], []), cancel):
         _, value_codec, flags = row.context
         old = bytes(row.raw_value)
+        written = 'utf-8' if value_codec == 'auto' else value_codec
         try:
             values = [calculate(node, row, target)
                       for target, node in zip(query.targets, nodes)]
@@ -216,6 +232,10 @@ def changed_records(env, txn, query, codecs, cancel):
                 if codec == 'auto' and flags['integerdup']:
                     codec = f'u{len(old) * 8}-{NATIVE_SUFFIX}'
                 new = to_bytes(values[0], codec, 'value')
+                if isinstance(values[0], bytes):
+                    written = 'hex'  # As they are, whatever the format.
+                elif codec != 'auto':
+                    written = codec
             else:
                 document = row.get('value')
                 if not isinstance(document, (dict, list)):
@@ -226,7 +246,7 @@ def changed_records(env, txn, query, codecs, cancel):
             raise QueryError(f'Record {shorten(row.get("key"))}: {exc}. '
                              'Nothing has been changed') from exc
         if new != old:
-            yield row.raw_key, old, new
+            yield row.raw_key, old, new, written
 
 
 def preview_update(manager, query, codecs=('auto', 'auto'), cancel=None):
@@ -234,15 +254,17 @@ def preview_update(manager, query, codecs=('auto', 'auto'), cancel=None):
     preview = Preview()
     with manager.read() as txn:
         plan = make_plan(manager.env, txn, query, codecs)
-        for key, old, new in changed_records(manager.env, txn, query, codecs,
-                                             cancel):
+        flag = plan.flags['integerdup']
+        for key, old, new, written in changed_records(
+                manager.env, txn, query, codecs, cancel):
             if not preview.count:
-                flag = plan.flags['integerdup']
                 preview.key = decode(key, plan.codecs[0],
                                      plan.flags['integerkey'])
                 preview.old = decode(old, plan.codecs[1], flag)
                 preview.new = decode(new, plan.codecs[1], flag)
             preview.count += 1
+            preview.add_types(type_changes(
+                'value', old, new, (plan.codecs[1], written), flag))
     return preview
 
 
@@ -257,10 +279,10 @@ def execute_update(manager, query, codecs=('auto', 'auto'), cancel=None):
         if table_flags(database, txn)['dupsort']:
             # All the old values leave first: a new one may be equal to
             # another that is also going to change.
-            for key, old, _ in records:
+            for key, old, *_ in records:
                 check_cancel(cancel)
                 txn.delete(key, old, db=database)
-        for key, _, new in records:
+        for key, _, new, _ in records:
             check_cancel(cancel)
             if not txn.put(key, new, dupdata=False, db=database):
                 raise ConflictError(

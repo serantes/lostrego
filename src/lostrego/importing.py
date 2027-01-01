@@ -4,15 +4,17 @@ import csv
 import io
 import json
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
 
 import lmdb
 
-from .changes import to_bytes, value_format
+from .changes import Preview, to_bytes, value_format
 from .core import CancelledError, ManagerError, check_cancel, unique_names
 from .query import Query, make_plan
+from .retyping import type_changes
 
 DELIMITERS = {',': 'Comma', ';': 'Semicolon', '\t': 'Tab', '|': 'Bar'}
 SAMPLE_CHARS = 2 ** 20
@@ -221,35 +223,12 @@ def make_record(row, options, is_csv):
                               if name != options.key}
 
 
-def import_records(manager, table, source, options, codecs=('auto', 'auto'),
-                   cancel=None):
-    """Import a file into a table; return ``(imported, skipped)``.
-
-    Everything is done in one transaction: with any error nothing is imported.
-    """
-    imported = skipped = 0
+@contextmanager
+def explained_errors(source):
+    """Tell in the errors where the file has the problem."""
     source.place = source.path.name
     try:
-        with manager.write() as txn:
-            plan = make_plan(manager.env, txn, Query('insert', table), codecs)
-            key_codec, value_codec = plan.codecs[0], value_format(txn, plan)
-            overwrite = (options.repeated == ON_REPEATED_REPLACE
-                         or plan.flags['dupsort'])
-            for row in source.rows(options):
-                check_cancel(cancel)
-                key, value = make_record(row, options, source.is_csv)
-                key = to_bytes(key, key_codec, 'key')
-                if not key:
-                    raise ManagerError('The key cannot be empty')
-                if txn.put(key, to_bytes(value, value_codec, 'value'),
-                           overwrite=overwrite, dupdata=False,
-                           db=plan.database):
-                    imported += 1
-                elif options.repeated == ON_REPEATED_STOP:
-                    raise ManagerError(
-                        f'"{row[options.key]}" already exists')
-                else:
-                    skipped += 1
+        yield
     except lmdb.BadValsizeError as exc:
         raise ManagerError(f'{source.place}: the key or the value is too long '
                            'for the table, or has a wrong size. Nothing has '
@@ -265,4 +244,60 @@ def import_records(manager, table, source, options, codecs=('auto', 'auto'),
     except ManagerError as exc:
         raise ManagerError(f'{source.place}: {exc}. Nothing has been '
                            'imported') from exc
+
+
+def read_records(source, options, codecs, cancel):
+    """Yield the key of each row, as it is written, and the record in bytes."""
+    for row in source.rows(options):
+        check_cancel(cancel)
+        name, value = make_record(row, options, source.is_csv)
+        key = to_bytes(name, codecs[0], 'key')
+        if not key:
+            raise ManagerError('The key cannot be empty')
+        yield name, key, to_bytes(value, codecs[1], 'value')
+
+
+def preview_import(manager, table, source, options, codecs=('auto', 'auto'),
+                   cancel=None):
+    """Find the changes of type in the records that would be replaced."""
+    preview = Preview()
+    if options.repeated != ON_REPEATED_REPLACE:
+        return preview
+    with explained_errors(source), manager.read() as txn:
+        plan = make_plan(manager.env, txn, Query('insert', table), codecs)
+        if plan.flags['dupsort']:
+            return preview  # Values are added to the key, not replaced.
+        codec = value_format(txn, plan)
+        written = 'utf-8' if codec == 'auto' else codec
+        for _, key, value in read_records(
+                source, options, (plan.codecs[0], codec), cancel):
+            old = txn.get(key, db=plan.database)
+            if old is not None and old != value:
+                preview.count += 1
+                preview.add_types(type_changes(
+                    'value', old, value, (plan.codecs[1], written)))
+    return preview
+
+
+def import_records(manager, table, source, options, codecs=('auto', 'auto'),
+                   cancel=None):
+    """Import a file into a table; return ``(imported, skipped)``.
+
+    Everything is done in one transaction: with any error nothing is imported.
+    """
+    imported = skipped = 0
+    with explained_errors(source), manager.write() as txn:
+        plan = make_plan(manager.env, txn, Query('insert', table), codecs)
+        overwrite = (options.repeated == ON_REPEATED_REPLACE
+                     or plan.flags['dupsort'])
+        for name, key, value in read_records(
+                source, options, (plan.codecs[0], value_format(txn, plan)),
+                cancel):
+            if txn.put(key, value, overwrite=overwrite, dupdata=False,
+                       db=plan.database):
+                imported += 1
+            elif options.repeated == ON_REPEATED_STOP:
+                raise ManagerError(f'"{name}" already exists')
+            else:
+                skipped += 1
     return imported, skipped

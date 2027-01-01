@@ -57,6 +57,10 @@
   Zstandard.
 - *Import…*, in the *Actions* of a table, adds the records of a CSV or JSON
   file.
+- Editing a record warns before changing the type of the key, of the value or of
+  a field inside a document, such as a number that would be saved as text. So
+  do `UPDATE` and *Import…*, telling in how many records, and overwriting a
+  record.
 - `UPDATE` changes values, or fields inside JSON ones, after showing how many
   records change and the first of them. `INSERT` adds records.
 - The formats chosen for each table are remembered, for the recent databases.

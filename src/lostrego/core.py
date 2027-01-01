@@ -82,7 +82,14 @@ class ManagerError(Exception):
 
 
 class ConflictError(ManagerError):
-    """Another application changed the record (or the key already exists)."""
+    """Another application changed the record (or the key already exists).
+
+    ``current`` is the value that would be overwritten, if any.
+    """
+
+    def __init__(self, message, current=None):
+        super().__init__(message)
+        self.current = current
 
 
 class BusyError(ManagerError):
@@ -961,14 +968,15 @@ class LmdbManager:
             database = open_table(self.env, txn, name)
             dupsort = table_flags(database, txn)['dupsort']
             old_key = original[0] if original else None
+            current = None if dupsort else txn.get(key, db=database)
             if original and not force:
                 if not self._unchanged(txn, database, original, dupsort):
                     raise ConflictError(
                         'Another application has modified or deleted this '
-                        'record since it was read.')
-            if (not dupsort and not force and key != old_key
-                    and txn.get(key, db=database) is not None):
-                raise ConflictError('A record with that key already exists.')
+                        'record since it was read.', current)
+            if not force and key != old_key and current is not None:
+                raise ConflictError('A record with that key already exists.',
+                                    current)
             if original and (dupsort or key != old_key):
                 txn.delete(old_key, original[1], db=database)
             txn.put(key, value, db=database)

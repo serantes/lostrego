@@ -176,6 +176,10 @@ The form shows the first records as they will be, and asks for:
   *dupsort* table the key gets another value, and only a repeated value counts
   as existing.
 
+If replacing would change the type of the data in any record, as explained in
+[Adding, editing and deleting](#adding-editing-and-deleting), it tells which
+fields and in how many records, and asks before importing anything.
+
 Keys and values are written in the format chosen for the table in the *Data*
 tab, as in [INSERT](#adding-records-with-a-query). Choose `hex` before importing
 binary data exported as `0x00ff`.
@@ -294,6 +298,22 @@ Data that does not fit the chosen format is shown as bytes.
 the key and another for the value. Changing the format converts what is
 already typed, if possible. On accepting, both are checked against their
 format. If you do not touch a field, its exact bytes are kept.
+
+LMDB does not keep the type of the data, so an application may fail if it finds
+another one. If accepting would change it, the form says what changes and asks
+before saving; *No*, the default, goes back to the form. It warns when:
+
+- the format is not the one the record had, such as a number of 8 bytes saved as
+  text or with 4 bytes;
+- a JSON document stops being valid and would be saved as text;
+- a text that is a number, a logical value or `null` stops being so, or the
+  reverse;
+- a field inside a document, at any depth, gets another type, as `TYPEOF` names
+  them: `30` is an integer, `30.5` a real and `"30"` a text.
+
+Adding or removing fields is not a change of type. Bytes whose format is unknown
+cannot be checked, unless you choose one. The same warning appears before
+overwriting a record that already exists or that another application has changed.
 
 When you edit a text, the lines you do not change keep their line endings, be
 they `\n`, `\r\n` or `\r`. The new ones get the most usual ending in that value.
@@ -747,6 +767,8 @@ UPDATE people SET value.age = value.age + 1, value.address.city = 'Lugo'
 
 It first shows how many records would change, with the first one before and
 after, and asks for confirmation. Those that would stay the same do not count.
+If the type of the data changes in any of them, it warns and tells which fields,
+from what type to what type and in how many records.
 There is no undo.
 
 - The expressions see the record as it was before the change.

@@ -56,6 +56,7 @@ from . import (
     explaining,
     importing,
     processes,
+    retyping,
 )
 from . import query as query_language
 from .constants import APP_NAME, MIB, ORGANIZATION, SETTINGS_NAME
@@ -170,6 +171,17 @@ def rows_as_json(names, rows):
                       ensure_ascii=False, indent=2, default=core.display)
     # A lone surrogate cannot be copied, but JSON can express it.
     return text.encode('utf-8', 'backslashreplace').decode('utf-8')
+
+
+def types_warning(preview):
+    """Paragraph with the changes of type of a query or an import, if any."""
+    if not preview.retyped:
+        return ''
+    common = [f'{change} ({times})'
+              for change, times in preview.types.most_common()]
+    return (f'WARNING: the type of the data changes in {preview.retyped} of '
+            f'the {preview.count} records that would be modified:\n'
+            f'{retyping.describe(common)}\n\n')
 
 
 class MainWindow(QMainWindow):
@@ -1267,8 +1279,17 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, 'Import', text)
             self.refresh()
 
-        self.submit('Import', lambda: importing.import_records(
-            self.manager, table, source, options, codecs, cancel), done,
+        def confirm(preview):
+            if not preview.retyped or self.confirm('Import', (
+                    f'{types_warning(preview)}'
+                    'The applications that use these records may not be able '
+                    'to read them. There is no undo. Import anyway?')):
+                self.submit('Import', lambda: importing.import_records(
+                    self.manager, table, source, options, codecs, cancel),
+                    done, cancel=cancel)
+
+        self.submit('Check types', lambda: importing.preview_import(
+            self.manager, table, source, options, codecs, cancel), confirm,
             cancel=cancel)
 
     def clear_table(self):
@@ -1516,7 +1537,8 @@ class MainWindow(QMainWindow):
         dialog = RecordDialog(self.current_codecs(), self.page.flags,
                               parent=self)
         if dialog.exec():
-            self.save_record(self.table, *dialog.values(), None)
+            self.save_record(self.table, *dialog.values(), None,
+                             written=dialog.current['value'])
 
     def edit_record(self):
         """Edit the selected record; in read-only mode, only show it."""
@@ -1527,15 +1549,28 @@ class MainWindow(QMainWindow):
         dialog = RecordDialog(self.current_codecs(), page.flags, record,
                               self, self.readonly)
         if dialog.exec() and not self.readonly and dialog.values() != record:
-            self.save_record(table, *dialog.values(), record)
+            self.save_record(table, *dialog.values(), record,
+                             written=dialog.current['value'])
 
-    def save_record(self, table, key, value, original, force=False):
-        """Save and, if there is a conflict, ask."""
+    def save_record(self, table, key, value, original, force=False,
+                    written='hex'):
+        """Save and, if there is a conflict, ask.
+
+        ``written`` is the format of the value, to warn if it replaces
+        another one of a different type.
+        """
+        codec, flags = self.current_codecs()[1], self.page.flags
+
         def failed(error):
             if not isinstance(error, core.ConflictError):
                 return False
-            if self.confirm('Conflict', f'{error}\n\nOverwrite it with your '
-                            'data?'):
+            found = [] if error.current is None else retyping.type_changes(
+                'value', error.current, value, (codec, written),
+                flags['integerdup'])
+            warning = ('The type of the data is going to change:\n\n'
+                       f'{retyping.describe(found)}\n\n' if found else '')
+            if self.confirm('Conflict', f'{error}\n\n{warning}Overwrite it '
+                            'with your data?'):
                 self.save_record(table, key, value, original, True)
             else:
                 self.refresh()
@@ -2171,6 +2206,7 @@ class MainWindow(QMainWindow):
         if self.confirm('UPDATE', (
                 f'{where}Change {count} records? There is no undo.\n\n'
                 f'First one: {key}\nBefore: {old}\nAfter: {new}\n\n'
+                f'{types_warning(preview)}'
                 'If another application writes before you confirm, it will '
                 'be applied to the data as it is at that moment.')):
             self.submit_query(page, lambda: changes.execute_update(

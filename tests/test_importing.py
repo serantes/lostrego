@@ -48,6 +48,41 @@ def content(db, name='t'):
     return dict(db.page(name).records)
 
 
+@pytest.mark.parametrize('repeated, table, codec, count, types', [
+    ('replace', 't', 'auto', 2, {'value.n: integer → text': 1}),
+    ('skip', 't', 'auto', 0, {}),
+    ('stop', 't', 'auto', 0, {}),
+    ('replace', 'dups', 'auto', 0, {}),
+    ('replace', 't', 'msgpack', 3, {
+        'value: JSON object → JSON object (msgpack)': 3}),
+])
+def test_preview_types(db, tmp_path, repeated, table, codec, count, types):
+    """Only the records that are replaced are compared; none changes."""
+    for key, value in ((b'a', b'{"n": 1}'), (b'b', b'{"n": 1}'),
+                       (b'c', b'{"n": 1}')):
+        db.save_record(table, key, value)
+    path = tmp_path / 'x.csv'
+    path.write_text('key,n\na,x\nb,2\nc,1\nnew,y\n')
+    before = content(db, table)
+    preview = importing.preview_import(
+        db, table, importing.examine(path),
+        importing.Options('key', repeated=repeated), ('auto', codec))
+    assert preview.count == count and content(db, table) == before
+    assert {str(change): times
+            for change, times in preview.types.items()} == types
+    assert preview.retyped == sum(types.values())
+
+
+def test_preview_errors(db, tmp_path):
+    """They tell the line, like those of the import."""
+    path = tmp_path / 'x.csv'
+    path.write_text('key,n\na,x\n,2\n')
+    with pytest.raises(core.ManagerError, match='Line 3: The key cannot be'):
+        importing.preview_import(
+            db, 't', importing.examine(path),
+            importing.Options('key', repeated='replace'))
+
+
 @pytest.mark.parametrize('text, expected', [
     ('12', 12), ('-3.50', -3.5), ('1e3', 1000.0), ('0', 0), ('', None),
     ('null', None), ('true', True), ('True', 'True'), ('007', '007'),

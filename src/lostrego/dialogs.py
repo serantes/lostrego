@@ -35,6 +35,7 @@ from .comparing import ADDED, CHANGED, REMOVED
 from .constants import MIB
 from .editor import QueryText
 from .formats import DOCUMENT_CODECS
+from .retyping import describe, type_changes
 from .widgets import (
     JSON_FORMATTED,
     GridModel,
@@ -289,6 +290,7 @@ class RecordDialog(FormDialog):
         super().__init__('View record' if readonly else title, parent)
         self.resize(680, 460)
         self.record = record
+        self.codecs, self.flags = codecs, flags
         # Bytes that the text of each part comes from.
         self.source = dict(zip(('key', 'value'), record or (None, None)))
         self.readonly = readonly
@@ -404,6 +406,40 @@ class RecordDialog(FormDialog):
             if part == 'key' and not raw:
                 return 'The key cannot be empty.'
         return None
+
+    def type_changes(self):
+        """What would change its type, compared with the original record."""
+        if not self.record:
+            return []
+        found = []
+        for index, (part, flag) in enumerate((('key', 'integerkey'),
+                                              ('value', 'integerdup'))):
+            found += type_changes(
+                part, self.record[index], self.encoded(part),
+                (self.codecs[index], self.current[part]), self.flags[flag])
+        return found
+
+    def validate(self):
+        """Accept the record if it is valid, warning if a type changes."""
+        if not self.readonly and not self.problem():
+            found = self.type_changes()
+            if found and not self.confirm_types(found):
+                return  # Back to the form, with what was typed.
+        super().validate()
+
+    def confirm_types(self, found):
+        """Ask whether to save in spite of the changes of type."""
+        buttons = QMessageBox.StandardButton
+        box = QMessageBox(
+            QMessageBox.Icon.Warning, 'Change of type',
+            'The type of the data is going to change:\n\n'
+            f'{describe(found)}\n\nThe applications that use this record may '
+            'not be able to read it. Save it anyway?',
+            buttons.Yes | buttons.No, self)
+        box.setDefaultButton(buttons.No)
+        # The names of the fields may look like HTML.
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        return box.exec() == buttons.Yes
 
     def values(self):
         """Key and value as bytes."""

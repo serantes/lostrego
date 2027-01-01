@@ -2302,3 +2302,108 @@ def test_new_tables_arrive_later(window, monkeypatch):
     window.refresh()
     settle(app, window)
     assert 'newer' in window.tables and not window.messages
+
+
+def test_record_dialog_warns_about_types(monkeypatch):
+    """Accepting a change of type asks first; refusing goes back."""
+    app = QApplication.instance() or QApplication([])
+    flags = dict.fromkeys(core.TABLE_FLAGS, False)
+    asked, answers = [], []
+
+    def answer(box):
+        asked.append(box.text())
+        assert box.textFormat() == Qt.TextFormat.PlainText
+        assert box.defaultButton() == box.button(
+            QMessageBox.StandardButton.No)
+        return answers.pop()
+
+    monkeypatch.setattr(QMessageBox, 'exec', answer)
+    number = (300).to_bytes(8, 'little')
+    dialog = RecordDialog(('auto', 'u64-le'), flags, (b'k', number))
+    dialog.combos['value'].setCurrentText('utf-8')
+    dialog.validate()  # The bytes are still the same.
+    assert dialog.result() and not asked
+    dialog = RecordDialog(('auto', 'u64-le'), flags, (b'k', number))
+    dialog.combos['value'].setCurrentText('utf-8')
+    dialog.value_edit.setPlainText('301')
+    answers.append(QMessageBox.StandardButton.No)
+    dialog.validate()
+    assert not dialog.result()
+    assert dialog.value_edit.toPlainText() == '301'
+    assert 'integer (u64-le) → integer written as text' in asked[-1]
+    answers.append(QMessageBox.StandardButton.Yes)
+    dialog.validate()
+    assert dialog.result() and dialog.values() == (b'k', b'301')
+    # Both parts are checked, and several fields are told at once.
+    dialog = RecordDialog(('auto', 'auto'), flags,
+                          (b'1', b'{"a": 1, "b": "x"}'))
+    dialog.key_edit.setText('one')
+    dialog.value_edit.setPlainText('{"a": "1", "b": 2}')
+    answers.append(QMessageBox.StandardButton.No)
+    dialog.validate()
+    for text in ('key: integer written as text → text',
+                 'value.a: integer → text', 'value.b: text → integer'):
+        assert text in asked[-1]
+    # Nothing to compare a new record with.
+    dialog = RecordDialog(('auto', 'auto'), flags)
+    dialog.key_edit.setText('k')
+    dialog.validate()
+    assert dialog.result() and len(asked) == 3
+    assert app is not None
+
+
+def test_type_warnings_in_the_window(window, monkeypatch):
+    """An UPDATE and overwriting another record warn about the types."""
+    app = QApplication.instance()
+    asked = []
+    monkeypatch.setattr(MainWindow, 'confirm',
+                        lambda *args: asked.append(args[2]))
+    window.save_record('people', b'p:000', b'[1]', None, written='utf-8')
+    settle(app, window)
+    assert 'value: JSON object → JSON array' in asked[-1]
+    window.save_record('people', b'p:000', b'{}', None, written='utf-8')
+    settle(app, window)
+    assert 'already exists' in asked[-1] and 'type' not in asked[-1]
+    window.tabs.setCurrentIndex(1)
+    for value, warned in (('5', True), ("'x'", False)):
+        window.query_edit.setPlainText(
+            f'UPDATE people SET value.name = {value}')
+        window.run_query()
+        settle(app, window)
+        assert ('WARNING' in asked[-1]) == warned
+        assert ('value.name: text → integer (25)' in asked[-1]) == warned
+    assert len(asked) == 4
+
+
+def test_import_warns_about_types(window, tmp_path, monkeypatch):
+    """Refusing imports nothing; without changes of type it does not ask."""
+    app = QApplication.instance()
+    path, asked, answers = tmp_path / 'new.csv', [], [False, True]
+    monkeypatch.setattr(main_window.QFileDialog, 'getOpenFileName',
+                        lambda *_: (str(path), ''))
+
+    def confirm(*args):
+        asked.append(args[2])
+        return answers.pop(0)
+
+    def accept(dialog):
+        dialog.repeated.setCurrentIndex(dialog.repeated.findData('replace'))
+        return True
+
+    monkeypatch.setattr(MainWindow, 'confirm', confirm)
+    monkeypatch.setattr(ImportDialog, 'exec', accept)
+
+    def load(text):
+        path.write_text(text)
+        window.import_file()
+        settle(app, window)
+        return window.page.records[0][1]
+
+    old = window.page.records[0][1]
+    wrong = 'key,name,age\np:000,5,1\np:001,Brais,2\n'
+    assert load(wrong) == old and not window.messages
+    assert '1 of the 2 records' in asked[0]
+    assert 'value.name: text → integer (1)' in asked[0]
+    assert load(wrong) == b'{"name": 5, "age": 1}' and len(asked) == 2
+    assert load('key,name,age\np:000,6,1\n') == b'{"name": 6, "age": 1}'
+    assert len(asked) == 2
