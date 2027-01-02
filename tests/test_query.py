@@ -556,3 +556,60 @@ def test_values_are_copied(own_db):
         own_db.save_record('raw', b'\xff', b'other', force=True)
         assert result.rows == [[b'\xff', value, len(value), len(value)]]
     assert type(result.rows[0][0]) is type(result.rows[0][1]) is bytes
+
+
+CONDITION_VALUES = [
+    b'Ana', b"it's 100% \\d", b'Fedrive\0', b'a\r\nb\tc', b'', b'12', b'-1.50',
+    'a\u00a0\u2029\U000e0001b'.encode(), b'\xff\0', b'null',
+    b'{"s": "x", "h": "(a|b)\\u0000\\n", "i": -3, "f": 1e-07, "t": true, '
+    b'"n": null, "l": [1, "\'"], "d": {"a": "\\u00a0"}, "big": 1e999}',
+    b'{ "s" : "spaces" }', b'12345678', core.encode('{"s": "z"}', 'zlib')]
+
+
+@pytest.mark.parametrize('codec', ['auto', 'utf-8', 'json', 'hex', 'u64-le',
+                                   'f64-be', 'unix64-be', 'zlib'])
+def test_find_condition(tmp_path, codec):
+    """The condition of a value finds it, with any format."""
+    manager = core.LmdbManager()
+    manager.create(tmp_path / 'db')
+    manager.create_table('t')
+    with manager.write() as txn:
+        database = manager.env.open_db(b't', txn)
+        for index, raw in enumerate(CONDITION_VALUES):
+            txn.put(b'k%d\0' % index, raw, db=database)
+    select = ('SELECT key, value AS "the value", size, UPPER(value), '
+              + ', '.join(f'value.{name}' for name in (
+                  's', 'h', 'i', 'f', 't', 'n', 'l', 'd', 'big'))
+              + ', value.i + 1, COALESCE(value.h, value) AS value FROM t')
+
+    def run(where=''):
+        return query.execute(manager, query.parse(select + where),
+                             ('utf-8', codec))
+
+    result, checked = run(), 0
+    assert len(result.rows) == len(CONDITION_VALUES)
+    for row, stored in zip(result.rows, result.stored):
+        for name, value, source in zip(result.names, row, stored):
+            condition = query.find_condition(name, value, source)
+            if condition is None:
+                assert value == float('inf')
+                continue
+            assert condition.isprintable()
+            assert row in run(f' WHERE {condition}').rows, condition
+            checked += 1
+    assert checked > 150
+    manager.close()
+
+
+def test_column_names_in_where():
+    """Each column has the name that WHERE understands."""
+    def names(text):
+        return [column.name for column in query.parse(text).columns]
+
+    assert names('SELECT *, key AS "a b", value.x, size + 1, size AS key '
+                 'FROM t') == [
+        '"key"', '"value"', '"a b"', '"value.x"', 'size + 1', '"size"']
+    assert names('SELECT value.x AS x, COUNT(*), MAX(size) + 1 AS m FROM t '
+                 'GROUP BY x') == ['"x"', None, None]
+    assert names('SELECT * FROM t JOIN u ON u.key = t.key') == [
+        '"t.key"', '"t.value"', '"u.key"', '"u.value"']

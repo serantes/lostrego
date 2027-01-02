@@ -8,11 +8,12 @@ import time
 
 import lmdb
 import pytest
-from PySide6.QtCore import QSettings, Qt
+from PySide6.QtCore import QPoint, QSettings, Qt
 from PySide6.QtGui import QKeySequence, QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QDialogButtonBox,
     QLabel,
     QLineEdit,
@@ -46,6 +47,7 @@ from lostrego.dialogs import (
     SourceDialog,
 )
 from lostrego.main_window import MainWindow
+from lostrego.widgets import GridModel
 
 
 @pytest.fixture(name='window')
@@ -428,21 +430,169 @@ def test_view_query_row(window, monkeypatch):
     dialog = view('SELECT value.name, size FROM people '
                   'ORDER BY key DESC LIMIT 3 OFFSET 1', 1)
     assert [edit.text() for edit in dialog.edits] == ['Ana 22', '18']
-    assert dialog.combos == [None, None]
+    assert [field.formats for field in dialog.fields] == [[], []]
     window.query_view.doubleClicked.emit(window.query_model.index(1, 0))
     assert len(shown) == 2
     dialog = view('SELECT key, value FROM people LIMIT 1')
     assert dialog.edits[0].text() == 'p:000'
-    combo, edit = dialog.combos[1], dialog.edits[1]
+    edit = dialog.edits[1]
     assert edit.toPlainText() == '{"name": "Ana 0"}'
-    combo.setCurrentText('json formatted')
+    dialog.set_format(1, 'json formatted')
     assert edit.toPlainText() == '{\n  "name": "Ana 0"\n}'
     assert edit.isReadOnly()
-    combo.setCurrentText('json')
+    dialog.set_format(1, 'json')
     assert edit.toPlainText() == '{"name": "Ana 0"}'
-    assert view('SELECT COUNT(*) FROM people').edits[0].text() == '25'
+    # There is nothing to choose, nor a WHERE for an aggregate.
+    dialog = view('SELECT COUNT(*) FROM people')
+    assert dialog.edits[0].text() == '25'
+    menu, _, _ = entries(lambda menu: dialog.fill_menu(0, menu))
+    assert menu.isEmpty()
     window.reset()
     assert not window.view_button.isEnabled()
+
+
+def test_view_query_row_formats(window, monkeypatch):
+    """The viewer shows the stored bytes, also those that are not seen."""
+    app = QApplication.instance()
+    shown = []
+    monkeypatch.setattr(RowDialog, 'exec',
+                        lambda dialog: shown.append(dialog))
+    manager = window.manager
+    manager.create_table('terms', integerkey=True)
+    manager.create_table('times', integerkey=True)
+    for key, term in ((1, b'Fedrive\0'), (2, b'\xff\0')):
+        manager.save_record('terms', key.to_bytes(8, sys.byteorder), term)
+    manager.save_record('times', (1).to_bytes(8, sys.byteorder),
+                        (7).to_bytes(4, 'big'))
+    window.codecs = {'terms': ('auto', 'utf-8'), 'times': ('auto', 'u32-be')}
+    window.tabs.setCurrentIndex(1)
+
+    def view(where):
+        window.query_edit.setPlainText(
+            'SELECT terms.key, terms.value AS term, times.value, '
+            'UPPER(terms.value) FROM terms '
+            f'LEFT JOIN times ON times.key = terms.key WHERE {where}')
+        window.run_query()
+        settle(app, window)
+        window.query_view.selectRow(0)
+        window.view_row()
+        return shown.pop()
+
+    def texts(dialog):
+        return [edit.text() if isinstance(edit, QLineEdit)
+                else edit.toPlainText() for edit in dialog.edits]
+
+    dialog = view("term PREFIX 'Fedrive'")
+    native = f'u64-{core.NATIVE_SUFFIX}'
+    assert [field.codec for field in dialog.fields] == [
+        native, 'utf-8', 'u32-be', None]
+    # Only the name and the text of each field.
+    assert [label.text() for label in dialog.findChildren(QLabel)] == [
+        'terms.key', 'term', 'times.value', 'UPPER(terms.value)']
+    assert not dialog.findChildren(QComboBox)
+    assert texts(dialog) == ['1', 'Fedrive\0', '7', 'FEDRIVE\0']
+    for index in range(3):
+        dialog.set_format(index, 'hex')
+    assert texts(dialog) == [(1).to_bytes(8, sys.byteorder).hex(),
+                             '4665647269766500', '00000007', 'FEDRIVE\0']
+    dialog.set_format(1, 'uuid')  # It does not fit.
+    assert texts(dialog)[1] == '4665647269766500'
+    menu, actions, _ = entries(lambda menu: dialog.fill_menu(1, menu))
+    assert list(actions) == ['Format', 'Copy WHERE condition']
+    formats = {action.text(): action
+               for action in actions['Format'].menu().actions()}
+    assert [name for name, action in formats.items()
+            if action.isChecked()] == ['hex']
+    assert formats['utf-8'].isEnabled() and formats['f64-be'].isEnabled()
+    assert not (formats['uuid'].isEnabled()
+                or formats['json formatted'].isEnabled())
+    formats['utf-8'].trigger()
+    assert texts(dialog)[1] == 'Fedrive\0'
+    # The condition finds the record; the text that is seen does not.
+    actions['Copy WHERE condition'].trigger()
+    condition = app.clipboard().text()
+    assert condition == """"term" = X'4665647269766500'"""
+    assert texts(view(condition))[0] == '1' and menu is not None
+    window.query_edit.setPlainText(
+        "SELECT key FROM terms WHERE value = 'Fedrive'")
+    window.run_query()
+    settle(app, window)
+    assert window.result.rows == []
+    # Bytes that are not a text, and a record that does not exist.
+    dialog = view('times.value IS NULL')
+    assert dialog.fields[1].codec == 'hex'
+    assert texts(dialog) == ['2', 'ff00', 'null', 'null']
+    assert dialog.fields[2].formats == []
+    window.query_edit.setPlainText('EXPLAIN SELECT key FROM terms')
+    window.run_query()
+    settle(app, window)
+    window.query_view.selectRow(0)
+    window.view_row()
+    dialog = shown.pop()
+    menu, _, _ = entries(lambda menu: dialog.fill_menu(0, menu))
+    assert menu.isEmpty()
+
+
+def test_hidden_characters():
+    """Those that are not drawn have a symbol in the tables."""
+    app = QApplication.instance() or QApplication([])
+    model = GridModel()
+    model.load(['a'], [['Fedrive\0\x7f'], ['a\tb\nc']])
+    roles = Qt.ItemDataRole
+    assert model.data(model.index(0, 0)) == 'Fedrive\u2400\u2421'
+    assert model.data(model.index(0, 0), roles.ToolTipRole) == (
+        'Fedrive\u2400\u2421')
+    assert model.rows[0] == ['Fedrive\0\x7f']  # What is copied.
+    assert model.data(model.index(1, 0)) == 'a\tb c'
+
+    assert app is not None
+
+
+def test_field_menus():
+    """The context menu of the fields, opened as with the mouse."""
+    app = QApplication.instance() or QApplication([])
+    flags = {'integerkey': False, 'integerdup': False}
+    record = b'k', b'Fedrive\0'
+    row = RowDialog(['a', 'b'], ['k', 'Fedrive\0'], None, [
+        query_language.Stored(raw, 'utf-8', False) for raw in record],
+        ['"a"', '"b"'])
+    dialogs_shown = [
+        (row, row.edits, ['"a" = ', '"b" = '], True)]
+    for readonly in (False, True):
+        dialog = RecordDialog(('auto', 'utf-8'), flags, record,
+                              readonly=readonly)
+        dialogs_shown.append((dialog, [dialog.key_edit, dialog.value_edit],
+                              ['key = ', 'value = '], False))
+    for dialog, edits, names, formats in dialogs_shown:
+        dialog.show()
+        for edit, name, literal in zip(
+                edits, names, ("'k'", "X'4665647269766500'")):
+            edit.customContextMenuRequested.emit(QPoint(2, 2))
+            menu = app.activePopupWidget()
+            actions = {action.text(): action for action in menu.actions()}
+            assert ('Format' in actions) == formats
+            assert len(actions) > 3  # Those of any text field are kept.
+            actions['Copy WHERE condition'].trigger()
+            assert app.clipboard().text() == name + literal
+            menu.close()
+        dialog.close()
+    dialog = RecordDialog(('auto', 'auto'), flags)  # There is no record yet.
+    assert dialog.condition('value') is None
+
+
+def test_view_query_row_documents():
+    """Compressed documents are indented too."""
+    app = QApplication.instance() or QApplication([])
+    raw = core.encode('{"a": 1}', 'zlib')
+    dialog = RowDialog(['value'], [{'a': 1}], None,
+                       [query_language.Stored(raw, 'zlib', False)])
+    edit = dialog.edits[0]
+    assert edit.toPlainText() == '{"a": 1}'
+    dialog.set_format(0, 'json formatted')
+    assert edit.toPlainText() == '{\n  "a": 1\n}'
+    dialog.set_format(0, 'hex')
+    assert edit.toPlainText() == raw.hex()
+    assert edit.isReadOnly() and app is not None
 
 
 def test_query_history(window, monkeypatch):
@@ -661,7 +811,7 @@ def test_row_dialog_fields():
     assert [edit.text() if isinstance(edit, QLineEdit)
             else edit.toPlainText() for edit in dialog.edits] == [
         'null', '0x00ff', 'x' * 5000, 'l1\nl2', '{bad']
-    assert dialog.combos == [None] * 5
+    assert [field.formats for field in dialog.fields] == [[]] * 5
     assert app is not None
 
 
@@ -718,6 +868,8 @@ def test_suggestions(window, tmp_path):
     assert labels() == []  # Already complete.
     press(Qt.Key.Key_Return)
     assert edit.toPlainText().endswith('people\n')
+    press(Qt.Key.Key_Tab)  # Without the list, it indents.
+    assert edit.toPlainText().endswith('people\n  ')
     query_language.parse(edit.toPlainText())
 
     # An emoji before the word does not move the replacement.
@@ -824,9 +976,9 @@ def test_result_column_names(window):
     settle(QApplication.instance(), window)
     assert window.query_model.columns == ['eS  ESPACIO', '<b>a & b']
     dialog = RowDialog(window.result.columns, window.result.rows[0])
-    label = dialog.findChildren(QLabel)[1]
-    assert label.text() == '<b>a & b'
-    assert label.textFormat() == Qt.TextFormat.PlainText
+    labels = {label.text(): label for label in dialog.findChildren(QLabel)}
+    assert 'eS  ESPACIO' in labels
+    assert labels['<b>a & b'].textFormat() == Qt.TextFormat.PlainText
 
 
 def test_export(window, tmp_path, monkeypatch):

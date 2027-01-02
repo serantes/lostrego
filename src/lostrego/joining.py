@@ -111,6 +111,11 @@ class MissingRow:
 
     raw = get
 
+    @staticmethod
+    def stored(_):
+        """There are no bytes."""
+        return None
+
 
 class JoinedRow:
     """Records of several tables seen as a single one."""
@@ -136,6 +141,11 @@ class JoinedRow:
         """Original bytes, to compare with X'...' literals."""
         row, field = self.locate(name)
         return row.raw(field)
+
+    def stored(self, name):
+        """Return a whole key or value as ``Stored``; ``None`` if other."""
+        row, field = self.locate(name)
+        return row.stored(field)
 
 
 class Finder:

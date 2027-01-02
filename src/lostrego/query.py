@@ -48,10 +48,13 @@ because LMDB has no other indexes. ``COUNT(*)`` alone reads no records, and
 """
 
 import heapq
+import json
+import math
 import re
 import time
 from contextlib import closing
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 from .core import (
     INT_CODECS,
@@ -136,6 +139,7 @@ class Column:
 
     label: str
     node: Node
+    name: str | None = None  # As WHERE has to call it, if it can.
 
 
 @dataclass
@@ -174,6 +178,14 @@ class Query:
     explained: object = None  # Query that EXPLAIN is about.
 
 
+class Stored(NamedTuple):
+    """Bytes of a key or a value, and how the query reads them."""
+
+    raw: bytes
+    codec: str
+    integer: bool  # If the table declares it as a native integer.
+
+
 @dataclass
 class Result:
     """Result of a query."""
@@ -184,6 +196,10 @@ class Result:
     ranged: bool = False
     counted: bool = False  # Without reading the records.
     truncated: bool = False
+    names: list = field(default_factory=list)  # Of the columns, in a WHERE.
+    # For each row, the ``Stored`` of the columns that are a whole key or
+    # value, and ``None`` for the others.
+    stored: list = field(default_factory=list)
 
 
 @dataclass
@@ -508,17 +524,24 @@ class Parser:
         if chosen is not None:
             nodes = [self.field(index, name) for index in chosen
                      for name in ('key', 'value')]
-            return [Column(self.label(node), node) for node in nodes]
+            return [Column(self.label(node), node, f'"{self.label(node)}"')
+                    for node in nodes]
         start = self.index
         node = self.expression()
         label = (self.label(node) if node.kind == 'field'
                  else self.source(start, self.index))
         if node == Node('aggregate', 'count', value=False):
             label = 'count'
+        name = f'"{label}"' if node.kind == 'field' else label
         if self.accept('as'):
             label = self.alias()
             self.aliases[label] = node
-        return [Column(label, node)]
+            # WHERE prefers the fields to the names given with AS.
+            if label not in FIELDS and not label.startswith('value.'):
+                name = f'"{label}"'
+        if any(find(node, 'aggregate')):
+            name = None
+        return [Column(label, node, name)]
 
     def field(self, index, name):
         """Node of a field of one of the tables.
@@ -899,6 +922,51 @@ def compile_pattern(operator, pattern):
         raise QueryError(f'Invalid regular expression: {exc}') from exc
 
 
+def find_condition(name, value, stored=None):
+    """Condition that finds a value, or ``None`` if there is none.
+
+    It only has characters that are not lost on copying and pasting it.
+
+    Args:
+        name: The field, as it is written in a query.
+        value: Its value in a result.
+        stored: Its ``Stored`` bytes, if it is a whole key or value.
+    """
+    if value is None:
+        return f'{name} IS NULL'
+    if isinstance(value, bool):
+        return f'{name} = {str(value).lower()}'
+    if isinstance(value, int) or (isinstance(value, float)
+                                  and math.isfinite(value)):
+        return f'{name} = {value!r}'
+    if isinstance(value, str) and value.isprintable():
+        return f'{name} = ' + quote(value)
+    if stored or isinstance(value, bytes):
+        return f"{name} = X'{(stored.raw if stored else value).hex()}'"
+    if isinstance(value, float):
+        return None  # Infinite or not a number, which cannot be written.
+    if not isinstance(value, str):
+        value = json.dumps(value, ensure_ascii=False)
+    pattern = ''.join(map(escape_character, value))
+    return f'{name} MATCHES ' + quote(rf'\A{pattern}\Z')
+
+
+def quote(text):
+    """Literal of a text."""
+    return "'" + text.replace("'", "''") + "'"
+
+
+def escape_character(character):
+    """Character in a regular expression, by its number if it is not seen."""
+    if character in r'\.^$*+?{}[]|()':
+        return '\\' + character
+    if character.isprintable():
+        return character
+    code = ord(character)
+    return (f'\\x{code:02x}' if code < 0x100 else f'\\u{code:04x}'
+            if code < 0x10000 else f'\\U{code:08x}')
+
+
 def parse(text):
     """Parse a query."""
     return Parser(text).parse()
@@ -958,6 +1026,17 @@ class Row:
         if name == 'key':
             return self.raw_key
         return bytes(self.raw_value) if name == 'value' else None
+
+    def stored(self, name):
+        """Return a whole key or value as ``Stored``; ``None`` if other."""
+        if name not in ('key', 'value'):
+            return None
+        key_codec, value_codec, flags = self.context
+        value, is_key = self.get(name), name == 'key'
+        # If it could not be decoded, it is already the original bytes.
+        raw = value if isinstance(value, bytes) else bytes(self.raw(name))
+        return Stored(raw, key_codec if is_key else value_codec,
+                      flags['integerkey' if is_key else 'integerdup'])
 
 
 def byte_order(codec, flags):
@@ -1409,7 +1488,8 @@ def execute(manager, query, codecs=('auto', 'auto'), cancel=None,
     """Run a SELECT over a snapshot of the database."""
     if query.action != 'select':
         raise QueryError('Only SELECT returns rows')
-    result = Result([column.label for column in query.columns], [])
+    result = Result([column.label for column in query.columns], [],
+                    names=[column.name for column in query.columns])
     limit = default_limit if query.limit is None else query.limit
     # One extra row tells whether the default limit truncates.
     wanted = query.offset + limit + (query.limit is None)
@@ -1426,6 +1506,9 @@ def execute(manager, query, codecs=('auto', 'auto'), cancel=None,
             values = [compute(column.node, row) for column in query.columns]
             result.rows.append([None if value is MISSING else value
                                 for value in values])
+            result.stored.append([
+                row.stored(column.node.name) if column.node.kind == 'field'
+                else None for column in query.columns])
     return result
 
 

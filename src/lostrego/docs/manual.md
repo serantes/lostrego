@@ -327,6 +327,9 @@ unchanged.
 In read-only mode the button is called *View…*. It opens the same form, where
 you can change the format but not the data.
 
+*Copy WHERE condition*, in the context menu of the key and of the value, copies
+the condition that finds the record in a [query](#query-tab), as it is stored.
+
 *Delete* removes the selected records after asking; several can be selected
 with Ctrl or Shift.
 
@@ -415,6 +418,12 @@ They help to find mistakes: a word that does not get the color of the keywords
 is not one, a quote or a comment that is not closed colors all that follows,
 and characters that queries do not have are underlined in red. The query is
 only checked as a whole on running it.
+
+### Indentation
+
+The Tab key writes two spaces, also when editing a saved query. If the list of
+suggestions is open, it writes the chosen name instead. The tabs of a pasted
+text are kept.
 
 ### Suggestions
 
@@ -734,12 +743,39 @@ a message says if there are more.
 
 *View…* (or a double click) shows the fields of the selected row, complete and
 one below another. It is always read-only: to modify a record, use the *Data*
-tab. Fields that are JSON documents can be shown as `json` or, indented, as
-`json formatted`.
+tab. The context menu of each field, with the right button, also has:
+
+- *Format*, to show a key or a value in any of the formats that fit it, and
+  other fields that are JSON documents as `json` or, indented, as `json
+  formatted`;
+- *Copy WHERE condition*, which copies the condition that finds that value, with
+  the name of the column, ready to paste in a query: `"name" = 'Ana'`. The
+  results of functions such as `COUNT` do not have it, because they go in
+  `HAVING`.
 
 *Export…* saves the result shown. As CSV, the values are written as you see
 them; as JSON, numbers, lists and documents keep their type, and columns with
 a repeated name get a number: `key`, `key_2`.
+
+### Characters that are not seen
+
+Some programs separate or end their texts with characters that are not drawn,
+such as the byte `00`. The tables show a symbol in their place: `notes␀`. It is
+only a mark: on copying the cell, the original character is copied, and it may
+be lost on pasting it, so that a condition with the copied text finds nothing.
+
+*Copy WHERE condition*, in the context menu of the fields of *View…* and of the
+form of the *Data* tab, takes them into account. It compares the bytes of the
+value:
+
+```sql
+SELECT * FROM files WHERE value = X'6e6f74657300'
+```
+
+If the exact value is not needed, `LIKE` is enough. `_` is any character, also
+one that is not seen: `value LIKE 'notes_'`. In `MATCHES` they are written with
+their number: `value MATCHES '^notes\x00'`. Both need the table to be in `utf-8`
+in the *Data* tab, because with `auto` these texts are bytes.
 
 ### Deleting with a query
 

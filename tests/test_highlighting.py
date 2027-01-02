@@ -4,7 +4,9 @@ import re
 from pathlib import Path
 
 import pytest
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QPalette
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 import lostrego
@@ -150,3 +152,20 @@ def test_editor_colors():
     editor.insertPlainText('*/')
     app.processEvents()
     assert colors(1)[0][2] == expected['keyword']
+
+
+def test_tab_writes_spaces():
+    """The Tab key indents with two spaces, in a single step to undo."""
+    app = QApplication.instance() or QApplication([])
+    editor = QueryText('a\tb')
+    QTest.keyClick(editor, Qt.Key.Key_Tab)
+    assert editor.toPlainText() == '  a\tb'  # The other tabs are kept.
+    editor.undo()
+    assert editor.toPlainText() == 'a\tb'
+    editor.selectAll()
+    QTest.keyClick(editor, Qt.Key.Key_Tab)
+    assert editor.toPlainText() == '  '
+    QTest.keyClick(editor, Qt.Key.Key_Tab,
+                   Qt.KeyboardModifier.ControlModifier)
+    assert editor.toPlainText() == '  '
+    assert app is not None

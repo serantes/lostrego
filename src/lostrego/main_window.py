@@ -2168,7 +2168,11 @@ class MainWindow(QMainWindow):
         if not self.view_button.isEnabled():
             return
         row = self.query_view.selectionModel().selectedRows()[0].row()
-        RowDialog(self.result.columns, self.result.rows[row], self).exec()
+        result = self.result
+        # The plan of EXPLAIN has no stored bytes.
+        stored = result.stored[row] if result.stored else None
+        RowDialog(result.columns, result.rows[row], self, stored,
+                  result.names).exec()
 
     def confirm_delete(self, page, query, codecs, count):
         """Confirm a DELETE showing the number of affected records."""

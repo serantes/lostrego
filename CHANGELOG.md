@@ -23,6 +23,7 @@
   the record without letting you change it.
 - The query editor suggests tables, keywords and the fields inside the JSON
   values, following the path (Ctrl+Space).
+- The Tab key writes two spaces in the queries, not a tab.
 - The settings are stored in `~/.config/iserantes/lostrego/`. To keep the
   existing ones, move `~/.config/lostrego/Lostrego.conf` there.
 - `install.sh` installs the program in `~/.local/opt/lostrego`, in its own
@@ -67,6 +68,12 @@
 - Fixed: on creating, renaming or duplicating a table, the *Data* tab kept the
   formats of the previous one, unlike the queries.
 - The size of the window and of its panels is remembered.
+- *View…*, in the results of a query, shows the keys and the values in any
+  format, chosen in the context menu of each field.
+- *Copy WHERE condition*, in the context menu of the fields of *View…* and of
+  the form of a record, copies the condition that finds that value in a query.
+- The characters that are not seen, such as a final `00`, are shown in the
+  tables with a symbol, `␀`.
 - The records and the results of queries have a context menu to copy keys,
   values and rows, also as JSON. Ctrl+C with several rows copies them all.
 - Backups, dumps, checks and slow filters can be cancelled, with a button in

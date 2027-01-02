@@ -14,6 +14,7 @@ from .widgets import TextEdit
 
 MAX_VISIBLE = 10
 MIN_LETTERS = 2  # Of a word, to suggest without being asked.
+INDENT = '  '  # What the Tab key writes.
 
 
 class QueryText(TextEdit):
@@ -31,6 +32,15 @@ class QueryText(TextEdit):
         super().changeEvent(event)
         if event.type() == QEvent.Type.PaletteChange and self.highlighter:
             self.highlighter.update_colors(self.palette())
+
+    def keyPressEvent(self, event):  # noqa: N802
+        """Write spaces where Qt would write a tab."""
+        if (event.text() == '\t' and not event.modifiers()
+                & Qt.KeyboardModifier.ControlModifier):
+            self.insertPlainText(INDENT)
+            self.ensureCursorVisible()
+            return
+        super().keyPressEvent(event)
 
 
 class QueryEdit(QueryText):

@@ -1,5 +1,6 @@
 """Table model and small widget helpers shared by the windows."""
 
+import re
 from html import escape
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex
@@ -18,6 +19,8 @@ from . import core
 
 MAX_CELL_CHARS = 300
 JSON_FORMATTED = 'json formatted'  # Only to view, so it is not a codec.
+# Characters that are not drawn, and the symbols that Unicode has for them.
+HIDDEN_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
 
 
 class TextEdit(QPlainTextEdit):
@@ -30,6 +33,12 @@ class TextEdit(QPlainTextEdit):
     def toPlainText(self):  # noqa: N802
         """Text, where only the ends of paragraphs become line breaks."""
         return self.document().toRawText().replace('\u2029', '\n')
+
+
+def reveal(text):
+    """Text with symbols, such as ``␀``, for the characters not drawn."""
+    return HIDDEN_RE.sub(lambda match: '\u2421' if match[0] == '\x7f'
+                         else chr(0x2400 + ord(match[0])), text)
 
 
 def plain_tooltip(text):
@@ -76,7 +85,7 @@ class GridModel(QAbstractTableModel):
             text = self.rows[index.row()][index.column()]
             limit = (MAX_CELL_CHARS if role == Qt.ItemDataRole.DisplayRole
                      else MAX_CELL_CHARS * 5)
-            text = text if len(text) <= limit else text[:limit] + '…'
+            text = reveal(text if len(text) <= limit else text[:limit] + '…')
             if role == Qt.ItemDataRole.DisplayRole:
                 return ' '.join(text.split('\n'))
             return plain_tooltip(text)
@@ -155,16 +164,48 @@ def make_grid(model, copied=None):
     return view
 
 
+def codec_names(include_auto=True, formatted=False):
+    """Codecs that can be chosen, in order."""
+    names = [codec for codec in core.CODECS
+             if include_auto or codec != 'auto']
+    if formatted:
+        names.insert(names.index('json') + 1, JSON_FORMATTED)
+    return names
+
+
 def make_codec_combo(current='auto', include_auto=True, formatted=False):
     """Codec drop-down."""
     combo = QComboBox()
     combo.setMaxVisibleItems(40)
-    combo.addItems([codec for codec in core.CODECS
-                    if include_auto or codec != 'auto'])
-    if formatted:
-        combo.insertItem(combo.findText('json') + 1, JSON_FORMATTED)
+    combo.addItems(codec_names(include_auto, formatted))
     combo.setCurrentText(current)
     return combo
+
+
+def extend_menu(edit, fill):
+    """Add entries to the context menu of a text field.
+
+    Args:
+        edit: The field.
+        fill: Function that receives the menu each time it is opened.
+    """
+    def show(position):
+        menu = edit.createStandardContextMenu()
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        menu.addSeparator()
+        fill(menu)
+        area = edit.viewport() if isinstance(edit, QPlainTextEdit) else edit
+        menu.popup(area.mapToGlobal(position))
+
+    edit.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+    edit.customContextMenuRequested.connect(show)
+
+
+def add_condition(menu, condition):
+    """Add to a menu the entry that copies the condition of a value."""
+    if condition:
+        menu.addAction('Copy WHERE condition', lambda: (
+            QApplication.clipboard().setText(condition)))
 
 
 def make_icon_button(name, fallback, text, slot):

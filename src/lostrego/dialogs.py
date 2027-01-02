@@ -3,9 +3,10 @@
 import re
 import time
 from collections import Counter
+from contextlib import suppress
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QFontDatabase, QKeySequence
+from PySide6.QtGui import QActionGroup, QFontDatabase, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -35,11 +36,15 @@ from .comparing import ADDED, CHANGED, REMOVED
 from .constants import MIB
 from .editor import QueryText
 from .formats import DOCUMENT_CODECS
+from .query import Stored, find_condition
 from .retyping import describe, type_changes
 from .widgets import (
     JSON_FORMATTED,
     GridModel,
     TextEdit,
+    add_condition,
+    codec_names,
+    extend_menu,
     make_button,
     make_codec_combo,
     make_grid,
@@ -47,6 +52,7 @@ from .widgets import (
 
 COUNTED = (ADDED, REMOVED, CHANGED)
 MAX_LINE_CHARS = 80  # Longer texts get a multi-line field.
+MAX_CHECKED_BYTES = MIB  # Of a value, to find out which formats it has.
 # Characters that the editor always turns into line breaks.
 PARAGRAPH_RE = re.compile('[\u2029\ufdd0\ufdd1]')
 LINE_END_RE = re.compile('(\r\n|[\r\n\u2029\ufdd0\ufdd1])')
@@ -333,10 +339,23 @@ class RecordDialog(FormDialog):
                                               self.current['key']))
             self.set_text('value', core.to_text(record[1],
                                                 self.current['value']))
-        self.form.addRow('Key format', self.combos['key'])
-        self.form.addRow('Key', self.key_edit)
-        self.form.addRow('Value format', self.combos['value'])
-        self.form.addRow('Value', self.value_edit)
+        for part, edit in (('key', self.key_edit),
+                           ('value', self.value_edit)):
+            self.form.addRow(f'{part.capitalize()} format',
+                             self.combos[part])
+            self.form.addRow(part.capitalize(), edit)
+            extend_menu(edit, lambda menu, part=part: add_condition(
+                menu, self.condition(part)))
+
+    def condition(self, part):
+        """Condition that finds the key or the value, as it is stored."""
+        if not self.record:
+            return None
+        index, flag = ((0, 'integerkey') if part == 'key'
+                       else (1, 'integerdup'))
+        stored = Stored(self.record[index], self.codecs[index],
+                        self.flags[flag])
+        return find_condition(part, core.decode(*stored), stored)
 
     def text(self, part):
         """Typed text."""
@@ -488,20 +507,96 @@ class GoToDialog(FormDialog):
         return None
 
 
-class RowDialog(QDialog):
-    """Read-only view of the fields in a row of a query result."""
+class RowField:
+    """Value shown in a :class:`RowDialog`, in the format chosen."""
 
-    def __init__(self, columns, row, parent=None):
+    def __init__(self, value, stored=None):
+        """Find out its formats.
+
+        Args:
+            value: The value.
+            stored: Its ``Stored`` bytes, to show them in any format. Without
+                them only the JSON documents have a choice.
+        """
+        self.stored, self.shown = stored, core.display(value)
+        self.formats, self.codec = [], None
+        if stored:
+            self.raw = stored.raw
+            self.formats = codec_names(include_auto=False, formatted=True)
+            self.codec = ('hex' if isinstance(value, bytes)
+                          else core.resolve_codec(*stored))
+            if not self.fits(self.codec):
+                self.codec = 'hex'
+        else:
+            self.raw = self.shown.encode('utf-8', 'replace')
+            if core.resolve_codec(self.raw, 'auto') == 'json':
+                self.formats, self.codec = ['json', JSON_FORMATTED], 'json'
+        self.base = self.codec  # That of the document which is indented.
+
+    def is_document(self):
+        """Tell whether it can be a JSON document."""
+        return self.codec in ('json', *DOCUMENT_CODECS)
+
+    def text(self, codec):
+        """Text in a format (raises ``ValueError`` if it does not fit)."""
+        if codec == JSON_FORMATTED:
+            raw = self.raw
+            if self.base in DOCUMENT_CODECS:
+                raw = core.to_text(raw, self.base).encode('utf-8')
+            return core.format_json(raw)
+        return core.to_text(self.raw, codec) if self.stored else self.shown
+
+    def fits(self, codec):
+        """Tell whether the bytes can be shown in a format."""
+        try:
+            self.text(codec)
+        except ValueError:
+            return False
+        return True
+
+    def choose(self, codec):
+        """Change the format and return the text (raises ``ValueError``)."""
+        text = self.text(codec)
+        self.codec = codec
+        if codec != JSON_FORMATTED:
+            self.base = codec
+        return text
+
+
+class RowDialog(QDialog):
+    """Read-only view of the fields in a row of a query result.
+
+    The context menu of each one has its formats and copies the condition
+    that finds it.
+    """
+
+    def __init__(self, columns, row, parent=None, stored=None, names=None):
+        """Create the dialog.
+
+        Args:
+            columns: Names of the fields.
+            row: Their values.
+            parent: Parent widget.
+            stored: For each field, its ``Stored`` bytes, to see them in any
+                format, or ``None`` if it only has a value.
+            names: For each field, how WHERE has to call it, or ``None`` if it
+                cannot.
+        """
         super().__init__(parent)
         self.setWindowTitle('View row')
         self.resize(680, 460)
-        self.edits, self.combos = [], []
+        self.row = row
+        self.names = names or [None] * len(row)
+        self.fields = [RowField(*pair) for pair
+                       in zip(row, stored or [None] * len(row))]
+        self.edits = []
         content = QWidget()
         form = QFormLayout(content)
         form.setFieldGrowthPolicy(
             QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
-        for name, value in zip(columns, row):
-            self.add_field(form, name, core.display(value))
+        for index, name in enumerate(columns):
+            self.edits.append(self.make_edit(index))
+            form.addRow(self.label(name), self.edits[index])
         area = QScrollArea()
         area.setWidgetResizable(True)
         area.setFrameShape(QFrame.Shape.NoFrame)
@@ -512,15 +607,12 @@ class RowDialog(QDialog):
         layout.addWidget(area)
         layout.addWidget(buttons)
 
-    def add_field(self, form, name, text):
-        """Add a field; if it is a JSON document, with its formats."""
-        raw = text.encode('utf-8', 'replace')
-        combo = None
-        if core.resolve_codec(raw, 'auto') == 'json':
-            combo = QComboBox()
-            combo.addItems(['json', JSON_FORMATTED])
-            form.addRow(self.label(f'{name} format'), combo)
-        if combo or len(text) > MAX_LINE_CHARS or not text.isprintable():
+    def make_edit(self, index):
+        """Text of a field, with its context menu."""
+        field = self.fields[index]
+        text = field.text(field.codec) if field.codec else field.shown
+        if (field.is_document() or len(text) > MAX_LINE_CHARS
+                or not text.isprintable()):
             edit = QPlainTextEdit(text)
         else:
             edit = QLineEdit(text)
@@ -528,14 +620,42 @@ class RowDialog(QDialog):
         edit.setReadOnly(True)
         edit.setFont(QFontDatabase.systemFont(
             QFontDatabase.SystemFont.FixedFont))
-        if combo:
-            combo.currentTextChanged.connect(
-                lambda codec: edit.setPlainText(
-                    core.format_json(raw) if codec == JSON_FORMATTED
-                    else text))
-        form.addRow(self.label(name), edit)
-        self.edits.append(edit)
-        self.combos.append(combo)
+        extend_menu(edit, lambda menu: self.fill_menu(index, menu))
+        if self.names[index]:
+            edit.setToolTip('The context menu has the formats and the '
+                            'condition for a WHERE' if field.formats else
+                            'The context menu has the condition for a WHERE')
+        return edit
+
+    def fill_menu(self, index, menu):
+        """Add the formats of a field and the condition that finds it."""
+        field = self.fields[index]
+        if field.formats:
+            formats = menu.addMenu('Format')
+            group = QActionGroup(formats)
+            large = len(field.raw) > MAX_CHECKED_BYTES
+            for codec in field.formats:
+                action = formats.addAction(
+                    codec, lambda *_, codec=codec: self.set_format(
+                        index, codec))
+                action.setCheckable(True)
+                action.setChecked(codec == field.codec)
+                action.setEnabled(large or field.fits(codec))
+                group.addAction(action)
+        if self.names[index]:
+            add_condition(menu, find_condition(
+                self.names[index], self.row[index], field.stored))
+
+    def set_format(self, index, codec):
+        """Show a field in another format, if it fits."""
+        edit = self.edits[index]
+        with suppress(ValueError):
+            text = self.fields[index].choose(codec)
+            if isinstance(edit, QLineEdit):
+                edit.setText(text)
+                edit.setCursorPosition(0)
+            else:
+                edit.setPlainText(text)
 
     @staticmethod
     def label(text):
