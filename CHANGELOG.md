@@ -1,13 +1,38 @@
 # Changelog
 
+## 0.4.0
+
+- Plugins add formats for the data of other applications. They are Python files
+  in `~/.local/share/iserantes/lostrego/plugins`, and only those chosen in
+  *Settings* are run. A table keeps its format if the plugin is missing.
+- A plugin for the index of Baloo, the file search of KDE, comes with the
+  program, and has to be chosen in *Settings*: `baloo` shows the type, the tags,
+  the rating and the words of a file, `idfilename` its folder and its name, and
+  `mtime/ctime` its dates. They are only for reading.
+- Editing a record warns before changing the type of the key, of the value or of
+  a field inside a document, such as a number that would be saved as text. So
+  do `UPDATE` and *Import…*, telling in how many records, and overwriting a
+  record.
+- If a column named with `AS` is a JSON value, its fields can be reached from
+  that name: `home.city`. The query editor suggests them.
+- A query that uses fields of the values, such as `value.name`, warns if none of
+  the values read is a document, usually because the table has another format.
+- *View…*, in the results of a query, shows the keys and the values in any
+  format, chosen in the context menu of each field.
+- *Copy WHERE condition*, in the context menu of the fields of *View…* and of
+  the form of a record, copies the condition that finds that value in a query.
+- The characters that are not seen, such as a final `00`, are shown in the
+  tables with a symbol, `␀`.
+- The Tab key writes two spaces in the queries, not a tab.
+- Fixed: with a large font, the texts of the settings window were cut.
+
 ## 0.3.0
 
 - The tests pass without fonts installed, as when the package is built. The
   application does not change.
 - `ORDER BY` accepts several criteria, each with `ASC` or `DESC`, and `NULLS
   FIRST` or `NULLS LAST`.
-- `AS` names the columns, with spaces if in double quotes. If the column is a
-  JSON value, its fields can be reached from that name: `home.city`.
+- `AS` names the columns, with spaces if in double quotes.
 - Queries can use `DISTINCT`, `GROUP BY`, `HAVING`, `COUNT`, `SUM`, `AVG`,
   `MIN`, `MAX`, `GROUP_CONCAT`, calculations, `CASE`, `CAST` and functions for
   texts, numbers and dates, `SPLIT` among them. Conditions can compare two fields.
@@ -23,8 +48,7 @@
 - In read-only mode the *Edit…* button of the *Data* tab is *View…* and shows
   the record without letting you change it.
 - The query editor suggests tables, keywords and the fields inside the JSON
-  values, following the path, also after a name given with `AS` (Ctrl+Space).
-- The Tab key writes two spaces in the queries, not a tab.
+  values, following the path (Ctrl+Space).
 - The settings are stored in `~/.config/iserantes/lostrego/`. To keep the
   existing ones, move `~/.config/lostrego/Lostrego.conf` there.
 - `install.sh` installs the program in `~/.local/opt/lostrego`, in its own
@@ -42,8 +66,6 @@
   process that has the database open, how long it has been reading and which
   one keeps the oldest version.
 - `JOIN` and `LEFT JOIN` add the records of other tables, searched by key.
-- A query that uses fields of the values, such as `value.name`, warns if none of
-  the values read is a document, usually because the table has another format.
 - `EXPLAIN`, before any query, tells which keys it would read and whether it
   would have to sort, without running it.
 - The queries are shown with colors for keywords, functions, fields, texts,
@@ -59,31 +81,14 @@
 - New formats for keys and values: integers with sign, floating point numbers,
   Unix dates, UUID, MessagePack, and text or JSON compressed with zlib, gzip or
   Zstandard.
-- Plugins add formats for the data of other applications. They are Python files
-  in `~/.local/share/iserantes/lostrego/plugins`, and only those chosen in
-  *Settings* are run. A table keeps its format if the plugin is missing.
-- A plugin for the index of Baloo, the file search of KDE, comes with the
-  program, and has to be chosen in *Settings*: `baloo` shows the type, the tags,
-  the rating and the words of a file, `idfilename` its folder and its name, and
-  `mtime/ctime` its dates. They are only for reading.
 - *Import…*, in the *Actions* of a table, adds the records of a CSV or JSON
   file.
-- Editing a record warns before changing the type of the key, of the value or of
-  a field inside a document, such as a number that would be saved as text. So
-  do `UPDATE` and *Import…*, telling in how many records, and overwriting a
-  record.
 - `UPDATE` changes values, or fields inside JSON ones, after showing how many
   records change and the first of them. `INSERT` adds records.
 - The formats chosen for each table are remembered, for the recent databases.
 - Fixed: on creating, renaming or duplicating a table, the *Data* tab kept the
   formats of the previous one, unlike the queries.
 - The size of the window and of its panels is remembered.
-- *View…*, in the results of a query, shows the keys and the values in any
-  format, chosen in the context menu of each field.
-- *Copy WHERE condition*, in the context menu of the fields of *View…* and of
-  the form of a record, copies the condition that finds that value in a query.
-- The characters that are not seen, such as a final `00`, are shown in the
-  tables with a symbol, `␀`.
 - The records and the results of queries have a context menu to copy keys,
   values and rows, also as JSON. Ctrl+C with several rows copies them all.
 - Backups, dumps, checks and slow filters can be cancelled, with a button in

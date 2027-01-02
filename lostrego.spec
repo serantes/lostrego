@@ -9,7 +9,7 @@
 %define pythons python3
 
 Name:           lostrego
-Version:        0.3.0
+Version:        0.4.0
 Release:        1
 Summary:        Graphical manager for LMDB databases
 License:        GPL-3.0-or-later
@@ -82,6 +82,17 @@ python3 -m pytest -p no:cacheprovider -o pythonpath=
 %{_datadir}/icons/hicolor/scalable/apps/lostrego.svg
 
 %changelog
+* Sat Jan 02 2027 Ignacio Serantes <kde@aynoa.net> - 0.4.0
+- Add plugins with formats for the data of other applications, and one for the
+  index of Baloo.
+- Warn before changing the type of the data, and if the values that a query
+  uses have no fields.
+- Reach and suggest the fields of a JSON value from its name in the queries.
+- Show the results of a query in any format, and copy the condition that finds
+  a value.
+- Show a symbol for the characters that are not seen.
+- Fix the texts cut in the settings window with a large font.
+
 * Thu Dec 31 2026 Ignacio Serantes <kde@aynoa.net> - 0.3.0
 - Extend the queries with joins by key, groups, functions, UPDATE, INSERT and
   EXPLAIN, and make them faster.
