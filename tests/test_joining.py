@@ -167,6 +167,25 @@ def test_same_as_by_hand(db, left):
         assert rows(db, f'{text} ORDER BY {order} LIMIT 2') == found[:2]
 
 
+def test_path_after_alias(db):
+    """The names given to the values of any table can be followed by a path."""
+    tables = 'FROM orders JOIN people ON people.key = orders.value.user'
+    result = run(db, 'SELECT orders.key, "people.value" AS "People", '
+                     f'"orders.value" AS "Order" {tables} '
+                     'WHERE ("People.name" = \'Ana\') AND Order.total > 60')
+    assert [row[0] for row in result.rows] == ['o:3']
+    parsed = query.parse(f'SELECT people.value AS people {tables} '
+                         "WHERE people.name = 'Ana' AND people.key = 'u:1'")
+    first, second = parsed.where.arguments
+    assert first.arguments[0].name == 'people.value.name'
+    assert second.arguments[0].name == 'people.key'  # That of the table.
+    # A table with its name in other case is a mistake, not a field.
+    for name in ('People.key', 'People.value.name'):
+        with pytest.raises(query.QueryError, match='the tables are orders'):
+            query.parse(f'SELECT people.value AS "People" {tables} '
+                        f'WHERE {name} = 1')
+
+
 def test_columns(db):
     """The columns tell which table they come from."""
     text = 'SELECT {} FROM people p JOIN tags t ON t.key = p.key'

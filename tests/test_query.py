@@ -89,6 +89,35 @@ def test_alias(db):
     assert result.rows == [['Brais'], ['Ana']]
 
 
+@pytest.mark.parametrize('text, expected', [
+    # The same field, whatever the clause.
+    ("SELECT value AS v FROM people WHERE v.name = 'Ana'",
+     "SELECT value AS v FROM people WHERE value.name = 'Ana'"),
+    ('SELECT value.a AS "my a" FROM people ORDER BY "My A.b.0" DESC',
+     'SELECT value.a AS "my a" FROM people ORDER BY value.a.b.0 DESC'),
+    ('SELECT value AS v, v.city FROM people GROUP BY value, v.city',
+     'SELECT value AS v, value.city FROM people GROUP BY value, value.city'),
+    ('SELECT value AS v FROM people WHERE v."first name" = 1',
+     'SELECT value AS v FROM people WHERE "value.first name" = 1'),
+    ('SELECT value AS v FROM people WHERE v.key = 1 AND v.size = 2',
+     'SELECT value AS v FROM people WHERE value.key = 1 AND value.size = 2'),
+    # The longest name, if there are several.
+    ('SELECT value.a AS "x.y", value.b AS x FROM people WHERE x.y.z = x.z',
+     'SELECT value.a AS "x.y", value.b AS x FROM people '
+     'WHERE value.a.z = value.b.z')])
+def test_path_after_alias(text, expected):
+    """The name of a value can be followed by the path to a field."""
+    assert query.parse(text) == query.parse(expected)
+
+
+@pytest.mark.parametrize('name', ['k.a', 's.a', 'u.a', 'v.', 'none.a'])
+def test_wrong_path_after_alias(name):
+    """Only the values have something inside."""
+    with pytest.raises(query.QueryError, match='fields are key'):
+        query.parse('SELECT key AS k, size AS s, UPPER(value.a) AS u, '
+                    f'value AS v FROM people WHERE {name} = 1')
+
+
 def test_columns(db):
     """Titles of the columns without a name."""
     result = run(db, 'SELECT *, value.name, UPPER( value.name ) /* x */\n '

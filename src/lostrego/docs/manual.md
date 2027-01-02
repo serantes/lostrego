@@ -651,6 +651,14 @@ SELECT value.name AS "Full  name", value.age AS age FROM people
 The name can be used in the rest of the query. If it is also the name of a
 field, `ORDER BY` uses the column and the other clauses use the field.
 
+If the column is a JSON value, or something inside it, the name can be followed
+by the path to a field:
+
+```sql
+SELECT key, value.address AS home FROM people
+  WHERE home.city = 'Vigo' ORDER BY home.street
+```
+
 ### Order
 
 `ORDER BY` takes one or more criteria separated by commas, each one with its

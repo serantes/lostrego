@@ -727,13 +727,14 @@ class Parser:
             text, size = text + following.value, 2  # o."value.a b"
         is_field = text in FIELDS or text.startswith('value.')
         node = None
-        if self.alias_first or not is_field:
-            node = self.aliases.get(text) or next(
-                (node for name, node in self.aliases.items()
-                 if name.lower() == text.lower() and not is_field),
-                None)
+        if not is_field:
+            node = self.named(text)
+        elif self.alias_first:
+            node = self.aliases.get(text)
         if node is None:
             node = self.qualified(text)
+        if node is None and not is_field:
+            node = self.inside_alias(text)
         if node is None:
             joined = len(self.names) > 1
             if is_field and joined:
@@ -749,6 +750,33 @@ class Parser:
             node = Node('field', text)
         self.index += size
         return node
+
+    def named(self, text):
+        """Expression with a name given with AS, or ``None``."""
+        return self.aliases.get(text) or next(
+            (node for name, node in self.aliases.items()
+             if name.lower() == text.lower()), None)
+
+    def inside_alias(self, text):
+        """Field inside a value that has a name given with AS, or ``None``."""
+        tables = [name.lower() for name in self.names]
+        # The names may have dots, so the longest one goes first.
+        for dot in reversed([*re.finditer(r'\.', text)]):
+            alias, rest = text[:dot.start()], text[dot.end():]
+            node = self.named(alias)
+            if node is None or not rest or not self.is_value(node):
+                continue
+            if alias.lower() in tables and (
+                    rest in FIELDS or rest.startswith('value.')):
+                continue  # Rather the field of a table, in another case.
+            return Node('field', f'{node.name}.{rest}')
+        return None
+
+    def is_value(self, node):
+        """Tell whether a node is a whole value or something inside one."""
+        return node.kind == 'field' and any(
+            f'{node.name}.'.startswith(f'{table}value.')
+            for table in ('', *(f'{name}.' for name in self.names[1:])))
 
     def function(self):
         """Function call."""

@@ -6,7 +6,8 @@
   application does not change.
 - `ORDER BY` accepts several criteria, each with `ASC` or `DESC`, and `NULLS
   FIRST` or `NULLS LAST`.
-- `AS` names the columns, with spaces if in double quotes.
+- `AS` names the columns, with spaces if in double quotes. If the column is a
+  JSON value, its fields can be reached from that name: `home.city`.
 - Queries can use `DISTINCT`, `GROUP BY`, `HAVING`, `COUNT`, `SUM`, `AVG`,
   `MIN`, `MAX`, `GROUP_CONCAT`, calculations, `CASE`, `CAST` and functions for
   texts, numbers and dates, `SPLIT` among them. Conditions can compare two fields.
