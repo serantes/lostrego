@@ -141,7 +141,7 @@ def test_load(folder):
     assert [path.name for path in folder.iterdir()] == ['points.py']
     plugins.load([BALOO])
     assert core.available_codecs() == (*core.CODECS, 'baloo', 'idfilename',
-                                       'mtime/ctime')
+                                       'idtree', 'mtime/ctime')
     plugins.unload()
     assert core.available_codecs() == core.CODECS
 
@@ -179,7 +179,8 @@ def test_faulty_plugins(folder, source, problem):
              for plugin in plugins.load(['zzz', 'points', BALOO])}
     assert problem in found['zzz'].problem and not found['zzz'].formats
     assert core.available_codecs() == (
-        *core.CODECS, 'baloo', 'idfilename', 'mtime/ctime', 'name', 'point')
+        *core.CODECS, 'baloo', 'idfilename', 'idtree', 'mtime/ctime', 'name',
+        'point')
 
 
 def test_dataclasses(folder):

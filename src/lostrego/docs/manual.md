@@ -367,13 +367,14 @@ you choose.
 
 Baloo, the file search of KDE, keeps its index in LMDB. The plugin
 `included/baloo` comes with Lostrego, but you have to choose it in
-*Settings > Settings…*. It adds three formats that show its values as JSON
+*Settings > Settings…*. It adds four formats that show its values as JSON
 documents, so that queries can use what is inside them:
 
 | Format | Tables | Fields |
 | --- | --- | --- |
 | `baloo` | `docterms`, `docfilenameterms`, `docxatrrterms` | `name`, `type`, `mime`, `rating`, `tags`, `comment`, `properties`, `words` |
 | `idfilename` | `idfilename` | `parent`, the key of the folder, and `name` |
+| `idtree` | `idtree` | `count`, how many files and folders there are in a folder, and `children`, their keys |
 | `mtime/ctime` | `documenttimedb` | `mtime` and `ctime`, two dates of 4 bytes |
 
 ```sql
@@ -387,6 +388,15 @@ SELECT f.value.name AS Name, folder.value.name AS Folder,
   WHERE x.value.rating >= 8 AND x.value.tags CONTAINS 'Kyoto'
 ```
 
+The folders with the most files and folders directly inside:
+
+```sql
+SELECT f.value.name AS Folder, t.value.count AS Files
+  FROM idtree AS t
+  JOIN idfilename AS f ON f.key = t.key
+  ORDER BY Files DESC LIMIT 20
+```
+
 - Choosing the plugin is not enough: select each table in the *Data* tab and
   choose its format in *Value*. `auto` does not recognize them, and `baloo` is
   not valid for all the tables.
@@ -398,6 +408,8 @@ SELECT f.value.name AS Name, folder.value.name AS Folder,
   finds both. `properties` has the words of each property, such as
   `value.properties.author`. The separate words of the tags are left out, and a
   term that is not known goes to `other`.
+- The keys of `children` can be looked up in `idfilename`. To list what is in a
+  folder, a condition on `value.parent` in `idfilename` is easier.
 - The dates are in UTC, like those of the other formats.
 - They cannot be written, neither in the form nor with `UPDATE` or `INSERT`,
   because the tables of the index depend on one another. *Edit…* lets you

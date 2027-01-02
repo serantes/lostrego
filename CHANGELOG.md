@@ -7,8 +7,9 @@
   *Settings* are run. A table keeps its format if the plugin is missing.
 - A plugin for the index of Baloo, the file search of KDE, comes with the
   program, and has to be chosen in *Settings*: `baloo` shows the type, the tags,
-  the rating and the words of a file, `idfilename` its folder and its name, and
-  `mtime/ctime` its dates. They are only for reading.
+  the rating and the words of a file, `idfilename` its folder and its name,
+  `mtime/ctime` its dates, and `idtree` how many files a folder has, and which.
+  They are only for reading.
 - Editing a record warns before changing the type of the key, of the value or of
   a field inside a document, such as a number that would be saved as text. So
   do `UPDATE` and *Import…*, telling in how many records, and overwriting a

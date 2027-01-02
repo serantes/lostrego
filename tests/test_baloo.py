@@ -31,6 +31,8 @@ VALUES = [
     # A piece that looks like another term, and prefixes not known.
     ('baloo', b'Cfoo\0TAG-x\1Q1\0T10\0', {
         'comment': ['foo', 'fooTAG-x'], 'other': ['Q1', 'T10']}),
+    ('idtree', struct.pack('<QQ', 3, ID), {
+        'count': 2, 'children': [3, ID]}),
     ('idfilename', struct.pack('<Q', ID) + 'playa ñ.jpg'.encode(), {
         'parent': ID, 'name': 'playa ñ.jpg'}),
     ('mtime/ctime', struct.pack('<II', 1750000000, 1750003600), {
@@ -56,6 +58,7 @@ def db_fixture(tmp_path):
             'idfilename': {1: bytes(8) + b'fotos',
                            ID: struct.pack('<Q', 1) + b'playa.jpg'},
             'docxatrrterms': {ID: XATTR},
+            'idtree': {1: struct.pack('<QQ', 3, ID)},
             'documenttimedb': {1: bytes(8), ID: struct.pack(
                 '<II', 1750000000, 1750003600)}}.items():
         manager.create_table(table, integerkey=True)
@@ -79,6 +82,7 @@ def test_read(codec, raw, value):
     ('baloo', (b'', b'a', b'\0', b'a\1', b'a\0\0', b'a\0b', b'\0a\0',
                b'\xff\0')),
     ('idfilename', (b'', b'1234567', bytes(8), bytes(8) + b'\xff')),
+    ('idtree', (b'', b'1234567', b'123456789')),
     ('mtime/ctime', (b'', b'1234567', b'123456789'))])
 def test_damaged(codec, values):
     """What is not as expected is shown as bytes."""
@@ -114,9 +118,23 @@ def test_queries(db):
         ['playa.jpg', 'fotos', '2025-06-15 15:06:40', 10, 'Viajes/Kioto']]
 
 
+def test_folders(db):
+    """The number of files in a folder, and one of them."""
+    parsed = query.parse('''
+        SELECT f.value.name, t.value.count, child.value.name
+          FROM idtree AS t
+          JOIN idfilename AS f ON f.key = t.key
+          JOIN idfilename AS child ON child.key = t.value.children.1
+          WHERE t.value.count > 1 ORDER BY t.value.count DESC''')
+    for join in parsed.joins:
+        join.codecs = 'auto', 'idfilename'
+    result = query.execute(db, parsed, ('auto', 'idtree'))
+    assert result.rows == [['fotos', 2, 'playa.jpg']]
+
+
 @pytest.mark.parametrize('table, codec, member', [
     ('docxatrrterms', 'baloo', 'rating'), ('idfilename', 'idfilename', 'name'),
-    ('documenttimedb', 'mtime/ctime', 'mtime')])
+    ('idtree', 'idtree', 'count'), ('documenttimedb', 'mtime/ctime', 'mtime')])
 def test_queries_do_not_write(db, table, codec, member):
     """No query can replace the bytes with the document that is shown."""
     before = db.page(table).records
@@ -139,7 +157,7 @@ def test_queries_do_not_write(db, table, codec, member):
 
 
 @pytest.mark.parametrize('codec, raw', [
-    (codec, raw) for codec, raw, _ in VALUES[:1] + VALUES[-3:-1]])
+    (codec, raw) for codec, raw, _ in VALUES[:1] + VALUES[-4:-1]])
 def test_form(codec, raw):
     """The form shows the document but does not let it be edited."""
     app = QApplication.instance() or QApplication([])

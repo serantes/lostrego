@@ -95,6 +95,16 @@ def read_entry(raw):
             'name': raw[8:].decode('utf-8')}
 
 
+def read_children(raw):
+    """Document with a value of ``idtree``: the files in a folder."""
+    count, rest = divmod(len(raw), 8)
+    if not count or rest:
+        raise ValueError('They are not keys of 8 bytes')
+    # The number goes first because the list can have thousands of them.
+    return {'count': count,
+            'children': list(struct.unpack(f'<{count}Q', raw))}
+
+
 def read_times(raw):
     """Document with the dates, in UTC, of ``documenttimedb``."""
     if len(raw) != 8:
@@ -105,4 +115,4 @@ def read_times(raw):
 
 
 FORMATS = {'baloo': read_terms, 'idfilename': read_entry,
-           'mtime/ctime': read_times}
+           'idtree': read_children, 'mtime/ctime': read_times}
