@@ -59,6 +59,7 @@ class Preview:
 
     ``retyped`` is the number of records where the type of something changes,
     and ``types`` has how many there are for each change of type.
+    ``without_fields`` is that of the :class:`Result` of a query.
     """
 
     count: int = 0
@@ -67,6 +68,7 @@ class Preview:
     new: object = None
     retyped: int = 0
     types: Counter = field(default_factory=Counter)
+    without_fields: list = field(default_factory=list)
 
     def add_types(self, found):
         """Count the changes of type of a record."""
@@ -232,12 +234,13 @@ def new_document(codec, changes):
 
 # -- UPDATE ----------------------------------------------------------------
 
-def changed_records(env, txn, query, codecs, cancel):
+def changed_records(env, txn, query, codecs, cancel, stats=None):
     """Yield what changes: key, old value, new one and its format."""
     writer, nodes = DocumentWriter(), query.rows[0]
     whole = query.targets == ['value']
-    for row in scan(env, txn, query, codecs, Result([], []), cancel):
-        _, value_codec, flags = row.context
+    stats = stats or Result([], [])
+    for row in scan(env, txn, query, codecs, stats, cancel):
+        _, value_codec, flags, _ = row.context
         old = bytes(row.raw_value)
         written = 'utf-8' if value_codec == 'auto' else value_codec
         try:
@@ -269,12 +272,12 @@ def changed_records(env, txn, query, codecs, cancel):
 
 def preview_update(manager, query, codecs=('auto', 'auto'), cancel=None):
     """Tell what an UPDATE would change, without changing it."""
-    preview = Preview()
+    preview, stats = Preview(), Result([], [])
     with manager.read() as txn:
         plan = make_plan(manager.env, txn, query, codecs)
         flag = plan.flags['integerdup']
         for key, old, new, written in changed_records(
-                manager.env, txn, query, codecs, cancel):
+                manager.env, txn, query, codecs, cancel, stats):
             if not preview.count:
                 preview.key = decode(key, plan.codecs[0],
                                      plan.flags['integerkey'])
@@ -283,6 +286,7 @@ def preview_update(manager, query, codecs=('auto', 'auto'), cancel=None):
             preview.count += 1
             preview.add_types(type_changes(
                 'value', old, new, (plan.codecs[1], written), flag))
+    preview.without_fields = stats.without_fields()
     return preview
 
 

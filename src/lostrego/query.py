@@ -95,7 +95,7 @@ from .formats import (
     TIME_CODECS,
     is_read_only,
 )
-from .joining import FIELDS, Join, Joiner, Source, lookup
+from .joining import FIELDS, Join, Joiner, Source, lookup, make_context
 
 DEFAULT_QUERY_LIMIT = 1000
 
@@ -207,6 +207,20 @@ class Result:
     # For each row, the ``Stored`` of the columns that are a whole key or
     # value, and ``None`` for the others.
     stored: list = field(default_factory=list)
+    uses: list = field(default_factory=list)  # ``ValueUse`` of each table.
+
+    def without_fields(self):
+        """Tables where the query looks for fields in values that have none.
+
+        Their format is probably not the right one.
+
+        Returns:
+            A list of tuples with the name of each table and its format.
+        """
+        found = {(use.table, use.codec) for use in self.uses if use.found}
+        return [pair for pair in dict.fromkeys(
+            (use.table, use.codec) for use in self.uses if use.searched)
+                if pair not in found]
 
 
 @dataclass
@@ -1037,7 +1051,7 @@ class Row:
         return self.cache[name]
 
     def _load(self, name):
-        key_codec, value_codec, flags = self.context
+        key_codec, value_codec, flags, use = self.context
         if name == 'key':
             return decode(self.raw_key, key_codec, flags['integerkey'])
         if name == 'value':
@@ -1046,6 +1060,9 @@ class Row:
         if name == 'size':
             return len(self.raw_value)
         value = self.get('value')
+        use.searched = True
+        if isinstance(value, (dict, list)):
+            use.found = True
         for part in name.split('.')[1:]:
             if isinstance(value, dict) and part in value:
                 value = value[part]
@@ -1066,7 +1083,7 @@ class Row:
         """Return a whole key or value as ``Stored``; ``None`` if other."""
         if name not in ('key', 'value'):
             return None
-        key_codec, value_codec, flags = self.context
+        key_codec, value_codec, flags, _ = self.context
         value, is_key = self.get(name), name == 'key'
         # If it could not be decoded, it is already the original bytes.
         raw = value if isinstance(value, bytes) else bytes(self.raw(name))
@@ -1345,7 +1362,7 @@ def scan(env, txn, query, codecs, stats, cancel=None, backward=False):
     """Yield the rows that satisfy the condition of ``query``."""
     plan = make_plan(env, txn, query, codecs)
     stats.ranged = plan.narrowed
-    context = (*plan.codecs, plan.flags)
+    context = make_context(plan.codecs, plan.flags, query.table, stats)
     joiner = Joiner(env, txn, query, plan.joined, Row, stats, cancel)
     with txn.cursor(plan.database) as cursor, closing(joiner):
         for key, value in plan.records(cursor, backward):
@@ -1559,11 +1576,14 @@ def execute(manager, query, codecs=('auto', 'auto'), cancel=None,
 
 
 def execute_delete(manager, query, codecs=('auto', 'auto'), cancel=None,
-                   dry_run=False):
-    """Delete whatever matches; ``dry_run`` only counts it."""
+                   dry_run=False, stats=None):
+    """Delete whatever matches; ``dry_run`` only counts it.
+
+    What is read is noted in ``stats``, a :class:`Result`.
+    """
     if query.action != 'delete':
         raise QueryError('It is not a DELETE')
-    stats = Result([], [])
+    stats = stats or Result([], [])
     if query.where is None and query.table is not None:
         # The whole table: no need to read the records. The main table does
         # not come this way because it also holds the list of tables.

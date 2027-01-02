@@ -101,6 +101,26 @@ def key_bytes(value, codec, size, longest):
     return raw if 0 < len(raw) <= longest else None
 
 
+@dataclass(slots=True)
+class ValueUse:
+    """Whether the values of a table have fields inside, if they are used."""
+
+    table: str | None
+    codec: str
+    searched: bool = False  # A query has looked for a field in some value.
+    found: bool = False  # Some of those values was a document or a list.
+
+
+def make_context(codecs, flags, table, stats):
+    """Return what the rows of a table need to know about it.
+
+    How its values are used is noted in ``stats``, the result of the query.
+    """
+    use = ValueUse(table, codecs[1])
+    stats.uses.append(use)
+    return *codecs, flags, use
+
+
 class MissingRow:
     """Record of a LEFT JOIN without a match: everything is null."""
 
@@ -155,7 +175,8 @@ class Finder:
         self.env, self.txn = env, txn
         self.join, self.source = join, source
         self.make_row, self.stats = make_row, stats
-        self.context = (*source.codecs, source.flags)
+        self.context = make_context(source.codecs, source.flags, join.table,
+                                    stats)
         self.cursor = txn.cursor(source.database)
         self.cache, self.cached = {}, 0
 

@@ -387,8 +387,9 @@ SELECT f.value.name AS Name, folder.value.name AS Folder,
   WHERE x.value.rating >= 8 AND x.value.tags CONTAINS 'Kyoto'
 ```
 
-- They have to be chosen for each table in the *Data* tab, in *Value*. `auto`
-  does not recognize them.
+- Choosing the plugin is not enough: select each table in the *Data* tab and
+  choose its format in *Value*. `auto` does not recognize them, and `baloo` is
+  not valid for all the tables.
 - `baloo` only shows the fields that a value has. `name`, `comment` and `words`
   are lists of words in alphabetical order, in lower case and without accents,
   because Baloo does not keep the original text. `type` is `archive`, `audio`,
@@ -860,6 +861,12 @@ SELECT key FROM sessions WHERE value MATCHES '^(tmp|old)-[0-9]+'
 Under the query you will see how many rows there are, how many records had to
 be read and how long it took. Without `LIMIT`, at most 1000 rows are shown and
 a message says if there are more.
+
+If a query uses fields such as `value.name` and none of the values read from a
+table is a JSON document, another message says so, because they are all missing.
+It usually means that the [format](#formats) of the table is not the right one:
+choose another in the *Data* tab. `DELETE` and `UPDATE` also say it before asking
+for confirmation.
 
 *View…* (or a double click) shows the fields of the selected row, complete and
 one below another. It is always read-only: to modify a record, use the *Data*

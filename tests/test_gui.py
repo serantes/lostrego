@@ -1647,6 +1647,37 @@ def test_update_and_insert(window, monkeypatch):
     assert not window.messages
 
 
+def test_warning_of_the_format(window, monkeypatch):
+    """It is told that the format of a table has no fields to look for."""
+    app, asked = QApplication.instance(), []
+    monkeypatch.setattr(MainWindow, 'confirm',
+                        lambda *args: asked.append(args[2]))
+    warning = ('\n⚠ people: no value read is a document with the format hex. '
+               'Choose another one in the Data tab')
+
+    def run(text):
+        window.query_edit.setPlainText(text)
+        window.run_query()
+        settle(app, window)
+        return window.query_label.text()
+
+    where = "WHERE value.name = 'Ana 1'"
+    assert '⚠' not in run(f'SELECT key FROM people {where}')
+    window.value_codec.setCurrentText('hex')
+    settle(app, window)
+    shown = run(f'SELECT key FROM people {where}')
+    assert shown.startswith('0 rows') and shown.endswith(warning)
+    assert '⚠' not in run('SELECT key FROM people')
+    for action in ('DELETE FROM people', "UPDATE people SET value = X'00'"):
+        assert run(f'{action} {where}').endswith(warning) and not asked
+        # The condition is true for all of them, because of the format.
+        assert run(f'{action} WHERE value.name IS NULL').endswith(warning)
+        assert f'{warning}\n\n' in asked.pop() and not asked
+        run(f"{action} WHERE key = 'p:000'")
+        assert '⚠' not in asked.pop() and not asked
+    assert not window.messages
+
+
 def test_confirm_shows_plain_text(window, monkeypatch):
     """Names and values that look like HTML are shown as they are."""
     monkeypatch.undo()

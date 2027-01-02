@@ -186,6 +186,36 @@ def test_path_after_alias(db):
                         f'WHERE {name} = 1')
 
 
+@pytest.mark.parametrize('text, codecs, joined, expected', [
+    # Every value read is something else, in any part of the query.
+    ("SELECT key FROM orders WHERE value.total = 50", 'hex', {},
+     [('orders', 'hex')]),
+    ('SELECT value.total FROM orders', 'hex', {}, [('orders', 'hex')]),
+    ('SELECT key FROM orders ORDER BY value.total', 'hex', {},
+     [('orders', 'hex')]),
+    ('SELECT MAX(value.total) FROM orders', 'hex', {}, [('orders', 'hex')]),
+    ("SELECT key FROM tags WHERE value.x IS NULL", 'auto', {},
+     [('tags', 'auto')]),
+    ('SELECT o.key, p.value.name FROM orders o JOIN people p '
+     "ON p.key = o.value.user", 'auto', {'p': ('auto', 'utf-8')},
+     [('people', 'utf-8')]),
+    ('SELECT o.key FROM orders o JOIN people p ON p.key = o.value.user',
+     'utf-8', {}, [('orders', 'utf-8')]),
+    # There is some document, although it has no such field.
+    ('SELECT value.none FROM orders', 'auto', {}, []),
+    # The value is not used, or only as a whole, or there are none.
+    ('SELECT key, value, size FROM orders', 'hex', {}, []),
+    ('SELECT COUNT(*) FROM orders', 'hex', {}, []),
+    ('SELECT value.x FROM empty', 'auto', {}, []),
+    ("SELECT value.total FROM orders WHERE key = 'none'", 'hex', {}, []),
+    ('SELECT o.key, p.value.name FROM orders o LEFT JOIN people p '
+     "ON p.key = 'none'", 'auto', {'p': ('auto', 'hex')}, [])])
+def test_without_fields(db, text, codecs, joined, expected):
+    """It is known if no value of a table has the fields that are used."""
+    result = run(db, text, ('auto', codecs), **joined)
+    assert result.without_fields() == expected
+
+
 def test_columns(db):
     """The columns tell which table they come from."""
     text = 'SELECT {} FROM people p JOIN tags t ON t.key = p.key'

@@ -187,6 +187,18 @@ def types_warning(preview):
             f'{retyping.describe(common)}\n\n')
 
 
+def format_warning(tables):
+    """Lines about the tables whose format is probably not the right one.
+
+    Args:
+        tables: What :meth:`query.Result.without_fields` returned.
+    """
+    return ''.join(
+        f'\n⚠ {core.MAIN_LABEL if name is None else name}: no value read is '
+        f'a document with the format {codec}. Choose another one in the Data '
+        'tab' for name, codec in tables)
+
+
 class MainWindow(QMainWindow):
     """Main window."""
 
@@ -2263,9 +2275,12 @@ class MainWindow(QMainWindow):
             return result, format_result(result, self.cancel)
 
         if query.action == 'delete':
+            stats = query_language.Result([], [])
             self.submit_query(page, lambda: query_language.execute_delete(
-                self.manager, query, codecs, self.cancel, dry_run=True),
-                lambda count: self.confirm_delete(page, query, codecs, count))
+                self.manager, query, codecs, self.cancel, True, stats),
+                lambda count: self.confirm_delete(
+                    page, query, codecs, count,
+                    format_warning(stats.without_fields())))
         elif query.action == 'update':
             self.submit_query(page, lambda: changes.preview_update(
                 self.manager, query, codecs, self.cancel),
@@ -2292,7 +2307,7 @@ class MainWindow(QMainWindow):
             text += ' · not narrowed by key'
         if result.truncated:
             text += ' · there are more; add LIMIT to see them'
-        self.set_message(page, text)
+        self.set_message(page, text + format_warning(result.without_fields()))
 
     def show_plan(self, page, result, rows):
         """Show how a query would be run."""
@@ -2310,7 +2325,7 @@ class MainWindow(QMainWindow):
         RowDialog(result.columns, result.rows[row], self, stored,
                   result.names).exec()
 
-    def confirm_delete(self, page, query, codecs, count):
+    def confirm_delete(self, page, query, codecs, count, warning=''):
         """Confirm a DELETE showing the number of affected records."""
         if query.where is None:
             label = core.MAIN_LABEL if query.table is None else query.table
@@ -2319,10 +2334,12 @@ class MainWindow(QMainWindow):
                     f'({count}) will be deleted for all applications, '
                     'including any added before you confirm. Continue?')
         else:
-            self.set_message(page, f'{count} records match the condition')
-            text = (f'Delete {count} records?\n\nIf another application '
-                    'writes before you confirm, the condition will be '
-                    'applied to the data as it is at that moment.')
+            self.set_message(
+                page, f'{count} records match the condition{warning}')
+            text = (f'Delete {count} records?\n{warning and warning + "\n"}\n'
+                    'If another application writes before you confirm, the '
+                    'condition will be applied to the data as it is at that '
+                    'moment.')
         if not count:
             return
         self.show_query(page)  # Another one may be visible now.
@@ -2334,8 +2351,8 @@ class MainWindow(QMainWindow):
 
     def confirm_update(self, page, query, codecs, preview):
         """Confirm an UPDATE showing its extent and the first change."""
-        count = preview.count
-        self.set_message(page, f'{count} records would change')
+        count, warning = preview.count, format_warning(preview.without_fields)
+        self.set_message(page, f'{count} records would change{warning}')
         if not count:
             return
         self.show_query(page)
@@ -2344,7 +2361,8 @@ class MainWindow(QMainWindow):
         key, old, new = map(changes.shorten,
                             (preview.key, preview.old, preview.new))
         if self.confirm('UPDATE', (
-                f'{where}Change {count} records? There is no undo.\n\n'
+                f'{where}Change {count} records? There is no undo.\n'
+                f'{warning and warning + "\n"}\n'
                 f'First one: {key}\nBefore: {old}\nAfter: {new}\n\n'
                 f'{types_warning(preview)}'
                 'If another application writes before you confirm, it will '
