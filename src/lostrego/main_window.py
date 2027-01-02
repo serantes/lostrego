@@ -769,6 +769,8 @@ class MainWindow(QMainWindow):
 
     def job_succeeded(self, job, result):
         """Deliver the result of a job."""
+        if job not in self.pending:
+            return  # It was on its way when the window was closed.
         self.pending.remove(job)
         self.update_progress()
         # Ignore requests made for a database that is no longer open.
@@ -783,6 +785,8 @@ class MainWindow(QMainWindow):
 
     def job_failed(self, job, error):
         """Report the error of a job."""
+        if job not in self.pending:
+            return  # It was on its way when the window was closed.
         self.pending.remove(job)
         self.update_progress()
         self.update_state()

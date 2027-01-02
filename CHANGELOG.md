@@ -25,6 +25,8 @@
   tables with a symbol, `␀`.
 - The Tab key writes two spaces in the queries, not a tab.
 - Fixed: with a large font, the texts of the settings window were cut.
+- Fixed: the program could crash on quitting, and so could the tests when the
+  package is built.
 
 ## 0.3.0
 

@@ -3,6 +3,7 @@
 import argparse
 import signal
 
+import shiboken6
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
@@ -63,4 +64,8 @@ def main():
     window.restore_layout()
     window.show()
     window.open_initial()
-    return app.exec()
+    code = app.exec()
+    # Otherwise PySide deletes at exit what is left, in any order. Deleting a
+    # button can then delete its window, and the button again, and crash.
+    shiboken6.delete(window)
+    return code

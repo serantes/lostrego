@@ -127,6 +127,19 @@ def test_value_filter(window):
     assert not window.messages
 
 
+def test_late_results(window, monkeypatch):
+    """What a job sends while the window is being closed is ignored."""
+    errors, ended = [], threading.Event()
+    monkeypatch.setattr(sys, 'excepthook', lambda *args: errors.append(args))
+    window.submit('Good', lambda: None, errors.append)
+    window.submit('Bad', lambda: 1 / 0, errors.append)
+    window.submit('Last', ended.set, errors.append)
+    assert ended.wait(10)
+    window.close()
+    QApplication.processEvents()
+    assert not errors and not window.messages
+
+
 def test_window(window, tmp_path):
     """Paging, queries, editing, conflict, full database and backup."""
     app = QApplication.instance()

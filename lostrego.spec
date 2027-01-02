@@ -92,6 +92,7 @@ python3 -m pytest -p no:cacheprovider -o pythonpath=
   a value.
 - Show a symbol for the characters that are not seen.
 - Fix the texts cut in the settings window with a large font.
+- Fix a crash on quitting, which also made the tests fail in the build service.
 
 * Thu Dec 31 2026 Ignacio Serantes <kde@aynoa.net> - 0.3.0
 - Extend the queries with joins by key, groups, functions, UPDATE, INSERT and
