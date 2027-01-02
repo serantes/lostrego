@@ -56,6 +56,9 @@
 - New formats for keys and values: integers with sign, floating point numbers,
   Unix dates, UUID, MessagePack, and text or JSON compressed with zlib, gzip or
   Zstandard.
+- Formats for the index of Baloo, the file search of KDE: `baloo` shows the
+  type, the tags, the rating and the words of a file, `idfilename` its folder and
+  its name, and `mtime/ctime` its dates. They are only for reading.
 - *Import…*, in the *Actions* of a table, adds the records of a CSV or JSON
   file.
 - Editing a record warns before changing the type of the key, of the value or of

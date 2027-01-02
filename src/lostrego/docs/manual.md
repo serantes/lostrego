@@ -264,6 +264,7 @@ recent ones.
 | `uuid` | UUID of 16 bytes |
 | `msgpack` | MessagePack document |
 | `zlib`, `gzip`, `zstd` | Compressed text or JSON |
+| `baloo`, `idfilename`, `mtime/ctime` | [Index of Baloo](#index-of-baloo), only for reading |
 
 The names ending in `-be` are big-endian and those in `-le`, little-endian.
 `zstd` is only there with Python 3.14, or if the `zstandard` package is
@@ -291,6 +292,43 @@ Data that does not fit the chosen format is shown as bytes.
   `hex` and `UPDATE` does not change its fields, so as not to lose data.
 - **Compressed** values are compressed again when saved. Those that are not a
   text inside, or take more than 64 MiB, are shown as the bytes stored.
+
+### Index of Baloo
+
+Baloo, the file search of KDE, keeps its index in LMDB. Three formats show its
+values as JSON documents, so that queries can use what is inside them:
+
+| Format | Tables | Fields |
+| --- | --- | --- |
+| `baloo` | `docterms`, `docfilenameterms`, `docxatrrterms` | `name`, `type`, `mime`, `rating`, `tags`, `comment`, `properties`, `words` |
+| `idfilename` | `idfilename` | `parent`, the key of the folder, and `name` |
+| `mtime/ctime` | `documenttimedb` | `mtime` and `ctime`, two dates of 4 bytes |
+
+```sql
+SELECT f.value.name AS Name, folder.value.name AS Folder,
+       d.value.mtime AS Modified, x.value.rating AS Rating,
+       x.value.tags AS Tags
+  FROM docxatrrterms AS x
+  JOIN idfilename AS f ON f.key = x.key
+  JOIN idfilename AS folder ON folder.key = f.value.parent
+  JOIN documenttimedb AS d ON d.key = x.key
+  WHERE x.value.rating >= 8 AND x.value.tags CONTAINS 'Kyoto'
+```
+
+- They have to be chosen for each table in the *Data* tab, in *Value*. `auto`
+  does not recognize them.
+- `baloo` only shows the fields that a value has. `name`, `comment` and `words`
+  are lists of words in alphabetical order, in lower case and without accents,
+  because Baloo does not keep the original text. `type` is `archive`, `audio`,
+  `document`, `empty`, `folder`, `image`, `presentation`, `spreadsheet`, `text`
+  or `video`, or a list if there are several; `value.type CONTAINS 'document'`
+  finds both. `properties` has the words of each property, such as
+  `value.properties.author`. The separate words of the tags are left out, and a
+  term that is not known goes to `other`.
+- The dates are in UTC, like those of the other formats.
+- They cannot be written, neither in the form nor with `UPDATE` or `INSERT`,
+  because the tables of the index depend on one another. *Edit…* lets you
+  choose another format, such as `hex`.
 
 ### Adding, editing and deleting
 

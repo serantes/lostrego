@@ -77,6 +77,7 @@ the application with a given database, and for the open test file.
 | `src/lostrego/joining.py` | Joins by key |
 | `src/lostrego/changes.py` | `UPDATE` and `INSERT` queries |
 | `src/lostrego/formats.py` | Formats: numbers, dates, UUID, MessagePack, compression |
+| `src/lostrego/baloo.py` | Formats of the index of Baloo |
 | `src/lostrego/explaining.py` | `EXPLAIN` |
 | `src/lostrego/highlighting.py` | Colors of the queries |
 | `src/lostrego/importing.py` | Import of CSV and JSON files |

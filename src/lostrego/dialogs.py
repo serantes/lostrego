@@ -35,7 +35,7 @@ from .changes import shorten
 from .comparing import ADDED, CHANGED, REMOVED
 from .constants import MIB
 from .editor import QueryText
-from .formats import DOCUMENT_CODECS
+from .formats import JSON_TEXT_CODECS, READ_ONLY
 from .query import Stored, find_condition
 from .retyping import describe, type_changes
 from .widgets import (
@@ -329,6 +329,8 @@ class RecordDialog(FormDialog):
             elif codec == 'auto':
                 codec = (f'u64-{core.NATIVE_SUFFIX}' if flags[flag]
                          else 'utf-8')
+            elif codec in READ_ONLY:
+                codec = 'hex'
             self.combos[part] = make_codec_combo(
                 codec, include_auto=False, formatted=part == 'value')
             self.current[part] = codec
@@ -344,8 +346,14 @@ class RecordDialog(FormDialog):
             self.form.addRow(f'{part.capitalize()} format',
                              self.combos[part])
             self.form.addRow(part.capitalize(), edit)
+            self.lock(part)
             extend_menu(edit, lambda menu, part=part: add_condition(
                 menu, self.condition(part)))
+
+    def lock(self, part):
+        """Allow typing only in the formats that can be written."""
+        edit = self.key_edit if part == 'key' else self.value_edit
+        edit.setReadOnly(self.readonly or self.current[part] in READ_ONLY)
 
     def condition(self, part):
         """Condition that finds the key or the value, as it is stored."""
@@ -376,7 +384,6 @@ class RecordDialog(FormDialog):
         if part == 'value' and self.typed is not None:
             self.set_text(part, self.typed)
             self.typed = None
-            self.value_edit.setReadOnly(self.readonly)
         formatted = codec == JSON_FORMATTED
         if formatted:
             # The current codec does not change: it is that of this text,
@@ -387,7 +394,7 @@ class RecordDialog(FormDialog):
             # When only viewing, the text always comes from the record.
             raw = (self.record[part == 'value'] if self.readonly
                    else self.encoded(part))
-            if formatted and self.current[part] in DOCUMENT_CODECS:
+            if formatted and self.current[part] in JSON_TEXT_CODECS:
                 raw = core.to_text(raw, self.current[part]).encode('utf-8')
             text = (core.format_json(raw) if formatted
                     else core.to_text(raw, codec))
@@ -398,6 +405,7 @@ class RecordDialog(FormDialog):
             pass  # Keep the text; it is validated on OK.
         if not formatted:
             self.current[part] = codec
+            self.lock(part)
 
     def encoded(self, part):
         """Bytes of the field; the original ones if left untouched."""
@@ -535,13 +543,13 @@ class RowField:
 
     def is_document(self):
         """Tell whether it can be a JSON document."""
-        return self.codec in ('json', *DOCUMENT_CODECS)
+        return self.codec in ('json', *JSON_TEXT_CODECS)
 
     def text(self, codec):
         """Text in a format (raises ``ValueError`` if it does not fit)."""
         if codec == JSON_FORMATTED:
             raw = self.raw
-            if self.base in DOCUMENT_CODECS:
+            if self.base in JSON_TEXT_CODECS:
                 raw = core.to_text(raw, self.base).encode('utf-8')
             return core.format_json(raw)
         return core.to_text(self.raw, codec) if self.stored else self.shown

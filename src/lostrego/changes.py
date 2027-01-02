@@ -33,6 +33,7 @@ from .formats import (
     COMPRESSIONS,
     DOCUMENT_CODECS,
     FLOAT_CODECS,
+    READ_ONLY,
     SIGNED_CODECS,
     TIME_CODECS,
     pack,
@@ -191,6 +192,8 @@ class DocumentWriter:
 
 def update_document(writer, raw, codec, document, changes):
     """Bytes of the document in a value, after some changes."""
+    if codec in READ_ONLY:
+        raise QueryError(f'the format {codec} is only for reading')
     if codec == 'msgpack':
         for path, value in changes:
             if isinstance(value, bytes):

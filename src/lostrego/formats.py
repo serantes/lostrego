@@ -15,6 +15,8 @@ from datetime import datetime, timedelta
 from functools import partial
 from uuid import UUID
 
+from .baloo import read_entry, read_terms, read_times
+
 try:
     from compression import zstd  # Python 3.14.
 except ImportError:
@@ -380,6 +382,18 @@ class Compression:
         return self.compress(text.encode('utf-8'))
 
 
+# -- Only to read ----------------------------------------------------------
+
+def reject_writing(_):
+    """Refuse to write a format."""
+    raise ValueError('This format is only for reading')
+
+
+def read_as_json(read, raw):
+    """JSON text of a document."""
+    return json.dumps(read(raw), ensure_ascii=False)
+
+
 # -- Lists -----------------------------------------------------------------
 
 ORDERS = {'be': 'big', 'le': 'little'}
@@ -402,6 +416,10 @@ COMPRESSIONS = {
 if zstd or zstandard:
     COMPRESSIONS['zstd'] = Compression(zstd_decompress, zstd_compress)
 
+# Documents made from bytes that cannot be written back.
+READ_ONLY = {'baloo': read_terms, 'idfilename': read_entry,
+             'mtime/ctime': read_times}
+
 FORMATS = {
     **{name: Format(partial(read_signed, *options),
                     partial(write_signed, *options))
@@ -416,6 +434,9 @@ FORMATS = {
     # ``core`` finds out whether there is a text or JSON inside.
     **{name: Format(item.text, item.write, item.text)
        for name, item in COMPRESSIONS.items()},
+    **{name: Format(read, reject_writing, partial(read_as_json, read))
+       for name, read in READ_ONLY.items()},
 }
-# Those that can hold a JSON document.
+# Those that can hold a JSON document, and those whose text may be JSON.
 DOCUMENT_CODECS = ('msgpack', *COMPRESSIONS)
+JSON_TEXT_CODECS = (*DOCUMENT_CODECS, *READ_ONLY)
