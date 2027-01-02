@@ -16,9 +16,9 @@ from PySide6.QtWidgets import (
 )
 
 from . import core
+from .formats import JSON_FORMATTED
 
 MAX_CELL_CHARS = 300
-JSON_FORMATTED = 'json formatted'  # Only to view, so it is not a codec.
 # Characters that are not drawn, and the symbols that Unicode has for them.
 HIDDEN_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
 
@@ -166,7 +166,7 @@ def make_grid(model, copied=None):
 
 def codec_names(include_auto=True, formatted=False):
     """Codecs that can be chosen, in order."""
-    names = [codec for codec in core.CODECS
+    names = [codec for codec in core.available_codecs()
              if include_auto or codec != 'auto']
     if formatted:
         names.insert(names.index('json') + 1, JSON_FORMATTED)

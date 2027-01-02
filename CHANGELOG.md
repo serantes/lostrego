@@ -56,9 +56,13 @@
 - New formats for keys and values: integers with sign, floating point numbers,
   Unix dates, UUID, MessagePack, and text or JSON compressed with zlib, gzip or
   Zstandard.
-- Formats for the index of Baloo, the file search of KDE: `baloo` shows the
-  type, the tags, the rating and the words of a file, `idfilename` its folder and
-  its name, and `mtime/ctime` its dates. They are only for reading.
+- Plugins add formats for the data of other applications. They are Python files
+  in `~/.local/share/iserantes/lostrego/plugins`, and only those chosen in
+  *Settings* are run. A table keeps its format if the plugin is missing.
+- A plugin for the index of Baloo, the file search of KDE, comes with the
+  program, and has to be chosen in *Settings*: `baloo` shows the type, the tags,
+  the rating and the words of a file, `idfilename` its folder and its name, and
+  `mtime/ctime` its dates. They are only for reading.
 - *Import…*, in the *Actions* of a table, adds the records of a CSV or JSON
   file.
 - Editing a record warns before changing the type of the key, of the value or of

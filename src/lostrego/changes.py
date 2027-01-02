@@ -20,6 +20,7 @@ from .core import (
     encode,
     open_table,
     table_flags,
+    to_text,
 )
 from .expressions import (
     MISSING,
@@ -31,13 +32,12 @@ from .expressions import (
 )
 from .formats import (
     COMPRESSIONS,
-    DOCUMENT_CODECS,
     FLOAT_CODECS,
-    READ_ONLY,
     SIGNED_CODECS,
     TIME_CODECS,
+    has_json_text,
+    is_read_only,
     pack,
-    read_msgpack,
     write_seconds,
 )
 from .query import Result, make_plan, scan
@@ -192,27 +192,42 @@ class DocumentWriter:
 
 def update_document(writer, raw, codec, document, changes):
     """Bytes of the document in a value, after some changes."""
-    if codec in READ_ONLY:
+    if is_read_only(codec):
         raise QueryError(f'the format {codec} is only for reading')
-    if codec == 'msgpack':
-        for path, value in changes:
-            if isinstance(value, bytes):
-                raise QueryError(f'{path}: a document cannot contain bytes')
-        try:
-            document = read_msgpack(raw, strict=True)
-            before = pack(document)
-            for path, value in changes:
-                set_member(document, path, copy.deepcopy(value))
-            after = pack(document)
-        except ValueError as exc:
-            raise QueryError(str(exc)) from exc
-        return raw if before == after else after
     if codec in COMPRESSIONS:
         content = COMPRESSIONS[codec].decompress(raw)
         updated = writer.update(content, document, changes)
         return (raw if updated == content
                 else COMPRESSIONS[codec].compress(updated))
-    return writer.update(raw, document, changes)
+    if not has_json_text(codec):
+        return writer.update(raw, document, changes)
+    for path, value in changes:
+        if isinstance(value, bytes):
+            raise QueryError(f'{path}: a document cannot contain bytes')
+    try:
+        # MessagePack rejects here what would be lost on writing it.
+        document = json.loads(to_text(raw, codec))
+        before = json.dumps(document, ensure_ascii=False)
+        for path, value in changes:
+            set_member(document, path, copy.deepcopy(value))
+        after = json.dumps(document, ensure_ascii=False)
+        return raw if before == after else encode(after, codec)
+    except ValueError as exc:
+        raise QueryError(str(exc)) from exc
+
+
+def new_document(codec, changes):
+    """Bytes of a document that only has the given members."""
+    raw = DocumentWriter().update(b'{}', {}, changes)
+    if codec in ('auto', 'json', 'utf-8'):
+        return raw
+    if not has_json_text(codec):
+        raise QueryError(f'A JSON document is not valid as {codec}')
+    try:
+        return encode(raw.decode('utf-8'), codec)
+    except ValueError as exc:
+        raise QueryError(
+            f'The document is not valid as {codec}: {exc}') from exc
 
 
 # -- UPDATE ----------------------------------------------------------------
@@ -322,14 +337,8 @@ def execute_insert(manager, query, codecs=('auto', 'auto'), cancel=None):
                 raise QueryError('The key cannot be empty')
             if 'value' in values:
                 value = to_bytes(values['value'], value_codec, 'value')
-            elif value_codec in ('auto', 'json', 'utf-8', *DOCUMENT_CODECS):
-                empty = (b'{}' if value_codec not in DOCUMENT_CODECS
-                         else encode('{}', value_codec))
-                value = update_document(DocumentWriter(), empty, value_codec,
-                                        {}, list(values.items()))
             else:
-                raise QueryError(f'A JSON document is not valid as '
-                                 f'{value_codec}')
+                value = new_document(value_codec, list(values.items()))
             if not txn.put(key, value, db=plan.database, dupdata=False,
                            overwrite=plan.flags['dupsort']):
                 raise ConflictError(

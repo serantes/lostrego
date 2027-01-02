@@ -97,8 +97,6 @@ def test_unfit_data(codec):
             text = core.to_text(raw, codec)
         except ValueError:
             continue
-        if codec in formats.READ_ONLY:
-            continue
         again = core.encode(text, codec)
         assert core.to_text(again, codec) == text
 

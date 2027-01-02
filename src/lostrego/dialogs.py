@@ -5,8 +5,13 @@ import time
 from collections import Counter
 from contextlib import suppress
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QActionGroup, QFontDatabase, QKeySequence
+from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtGui import (
+    QActionGroup,
+    QDesktopServices,
+    QFontDatabase,
+    QKeySequence,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -20,6 +25,8 @@ from PySide6.QtWidgets import (
     QKeySequenceEdit,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMessageBox,
     QPlainTextEdit,
     QRadioButton,
@@ -30,12 +37,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import core, importing
+from . import core, importing, plugins
 from .changes import shorten
 from .comparing import ADDED, CHANGED, REMOVED
 from .constants import MIB
 from .editor import QueryText
-from .formats import JSON_TEXT_CODECS, READ_ONLY
+from .formats import has_json_text, is_read_only
 from .query import Stored, find_condition
 from .retyping import describe, type_changes
 from .widgets import (
@@ -48,6 +55,7 @@ from .widgets import (
     make_button,
     make_codec_combo,
     make_grid,
+    plain_tooltip,
 )
 
 COUNTED = (ADDED, REMOVED, CHANGED)
@@ -137,7 +145,17 @@ class SettingsDialog(FormDialog):
     """Application settings."""
 
     def __init__(self, history_size, clear_queries, readonly, open_last,
-                 parent=None):
+                 found=(), parent=None):
+        """Create the dialog.
+
+        Args:
+            history_size: Number of databases to remember.
+            clear_queries: Whether the last queries are cleared on exit.
+            readonly: Whether the databases are opened read-only.
+            open_last: Whether the last database is opened at startup.
+            found: Each :class:`plugins.Plugin` there is.
+            parent: Parent widget.
+        """
         super().__init__('Settings', parent)
         self.history_size = QSpinBox()
         self.history_size.setRange(0, 100)
@@ -162,6 +180,57 @@ class SettingsDialog(FormDialog):
         self.open_last.setToolTip(
             'None is opened if you closed it before quitting')
         self.form.addRow('', self.open_last)
+        self.plugins = QListWidget()
+        self.plugins.setWordWrap(True)
+        self.plugins.setSpacing(3)
+        self.plugins.setSelectionMode(
+            QAbstractItemView.SelectionMode.NoSelection)
+        for plugin in found:
+            self.add_plugin(plugin)
+        self.form.addRow('Plugins that add formats', self.plugins)
+        note = QLabel('A plugin is a program, which can do anything that you '
+                      'can: choose only those you trust.')
+        note.setWordWrap(True)
+        self.form.addRow('', note)
+        row = QHBoxLayout()
+        row.addWidget(make_button(
+            'Open the folder of plugins', self.open_folder,
+            'The files you put there appear the next time you open this '
+            'window'))
+        row.addStretch()
+        self.form.addRow('', row)
+
+    def add_plugin(self, plugin):
+        """Add a plugin to the list, with a box to choose it."""
+        lines = [plugin.key + (f': {plugin.description}'
+                               if plugin.description else '')]
+        if plugin.formats:
+            lines.append(f'Formats: {", ".join(plugin.formats)}')
+        if plugin.problem:
+            lines.append(f'⚠ {plugin.problem}')
+        item = QListWidgetItem('\n'.join(lines), self.plugins)
+        item.setData(Qt.ItemDataRole.UserRole, plugin.key)
+        item.setToolTip(plain_tooltip(str(plugin.path)))
+        item.setFlags(Qt.ItemFlag.ItemIsEnabled
+                      | Qt.ItemFlag.ItemIsUserCheckable)
+        item.setCheckState(Qt.CheckState.Checked if plugin.enabled
+                           else Qt.CheckState.Unchecked)
+
+    def enabled_plugins(self):
+        """Keys of the chosen plugins."""
+        items = map(self.plugins.item, range(self.plugins.count()))
+        return [item.data(Qt.ItemDataRole.UserRole) for item in items
+                if item.checkState() == Qt.CheckState.Checked]
+
+    def open_folder(self):
+        """Show the folder of the plugins, creating it if needed."""
+        folder = plugins.user_folder()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            QMessageBox.warning(self, 'Plugins', str(exc))
+        else:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
 
 class ShortcutsDialog(FormDialog):
@@ -329,7 +398,7 @@ class RecordDialog(FormDialog):
             elif codec == 'auto':
                 codec = (f'u64-{core.NATIVE_SUFFIX}' if flags[flag]
                          else 'utf-8')
-            elif codec in READ_ONLY:
+            elif is_read_only(codec):
                 codec = 'hex'
             self.combos[part] = make_codec_combo(
                 codec, include_auto=False, formatted=part == 'value')
@@ -353,7 +422,7 @@ class RecordDialog(FormDialog):
     def lock(self, part):
         """Allow typing only in the formats that can be written."""
         edit = self.key_edit if part == 'key' else self.value_edit
-        edit.setReadOnly(self.readonly or self.current[part] in READ_ONLY)
+        edit.setReadOnly(self.readonly or is_read_only(self.current[part]))
 
     def condition(self, part):
         """Condition that finds the key or the value, as it is stored."""
@@ -394,7 +463,7 @@ class RecordDialog(FormDialog):
             # When only viewing, the text always comes from the record.
             raw = (self.record[part == 'value'] if self.readonly
                    else self.encoded(part))
-            if formatted and self.current[part] in JSON_TEXT_CODECS:
+            if formatted and has_json_text(self.current[part]):
                 raw = core.to_text(raw, self.current[part]).encode('utf-8')
             text = (core.format_json(raw) if formatted
                     else core.to_text(raw, codec))
@@ -543,13 +612,13 @@ class RowField:
 
     def is_document(self):
         """Tell whether it can be a JSON document."""
-        return self.codec in ('json', *JSON_TEXT_CODECS)
+        return self.codec == 'json' or has_json_text(self.codec)
 
     def text(self, codec):
         """Text in a format (raises ``ValueError`` if it does not fit)."""
         if codec == JSON_FORMATTED:
             raw = self.raw
-            if self.base in JSON_TEXT_CODECS:
+            if has_json_text(self.base):
                 raw = core.to_text(raw, self.base).encode('utf-8')
             return core.format_json(raw)
         return core.to_text(self.raw, codec) if self.stored else self.shown

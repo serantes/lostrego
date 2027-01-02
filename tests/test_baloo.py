@@ -1,4 +1,4 @@
-"""Formats of the index of Baloo."""
+"""Included plugin with the formats of the index of Baloo."""
 
 import json
 import struct
@@ -6,9 +6,10 @@ import struct
 import pytest
 from PySide6.QtWidgets import QApplication
 
-from lostrego import baloo, changes, core, query
+from lostrego import changes, core, plugins, query
 from lostrego.dialogs import RecordDialog
-from lostrego.formats import READ_ONLY
+from lostrego.formats import is_read_only
+from lostrego.included import baloo
 
 # Like the real ones: the terms are sorted and those that start with the
 # previous one only have the rest, ended in 01.
@@ -36,6 +37,14 @@ VALUES = [
         'mtime': '2025-06-15 15:06:40', 'ctime': '2025-06-15 16:06:40'}),
     ('mtime/ctime', b'\xff' * 8, {
         'mtime': '2106-02-07 06:28:15', 'ctime': '2106-02-07 06:28:15'})]
+
+
+@pytest.fixture(autouse=True)
+def plugin_fixture():
+    """Load the plugin, which is disabled by default."""
+    plugins.load(['included/baloo'])
+    yield
+    plugins.unload()
 
 
 @pytest.fixture(name='db')
@@ -153,5 +162,5 @@ def test_form(codec, raw):
     # A new record starts with a format that can be written.
     dialog = RecordDialog(('utf-8', codec), flags)
     assert dialog.combos['value'].currentText() == 'hex'
-    assert not dialog.value_edit.isReadOnly() and codec in READ_ONLY
+    assert not dialog.value_edit.isReadOnly() and is_read_only(codec)
     assert app is not None

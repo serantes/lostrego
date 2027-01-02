@@ -3,6 +3,8 @@
 Each one has a function that reads bytes and another that writes a text. Both
 raise ``ValueError`` if the data does not fit, so that nothing is ever shown
 or saved as something it is not.
+
+The module ``plugins`` adds others to ``FORMATS`` while the program runs.
 """
 
 import json
@@ -14,8 +16,6 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import partial
 from uuid import UUID
-
-from .baloo import read_entry, read_terms, read_times
 
 try:
     from compression import zstd  # Python 3.14.
@@ -32,6 +32,7 @@ TIME_RE = re.compile(r'\d{4}-\d\d-\d\d([ T]\d\d:\d\d(:\d\d(\.\d{1,6})?)?'
 MAX_CONTENT_BYTES = 64 * 1024 ** 2  # A few bytes can expand to gigabytes.
 MAX_DEPTH = 200  # Of the MessagePack documents.
 MSGPACK_TIME = -1  # Type of the extension with a date.
+JSON_FORMATTED = 'json formatted'  # Only to view, so it is not a format.
 
 
 @dataclass
@@ -39,12 +40,19 @@ class Format:
     """How to read and write a format."""
 
     read: object  # From bytes to the value shown and used in queries.
-    write: object  # From the text of a form to bytes.
+    write: object = None  # From the text of a form to bytes, if it can.
     text: object = None  # From bytes to the text of a form.
+    plugin: bool = False  # Whether it is not one of the program.
 
     def to_text(self, raw):
         """Text of a form; writing it gives equivalent bytes."""
         return self.text(raw) if self.text else str(self.read(raw))
+
+    def from_text(self, text):
+        """Bytes of the text of a form."""
+        if self.write is None:
+            raise ValueError('This format is only for reading')
+        return self.write(text)
 
 
 # -- Numbers ---------------------------------------------------------------
@@ -382,18 +390,6 @@ class Compression:
         return self.compress(text.encode('utf-8'))
 
 
-# -- Only to read ----------------------------------------------------------
-
-def reject_writing(_):
-    """Refuse to write a format."""
-    raise ValueError('This format is only for reading')
-
-
-def read_as_json(read, raw):
-    """JSON text of a document."""
-    return json.dumps(read(raw), ensure_ascii=False)
-
-
 # -- Lists -----------------------------------------------------------------
 
 ORDERS = {'be': 'big', 'le': 'little'}
@@ -416,10 +412,6 @@ COMPRESSIONS = {
 if zstd or zstandard:
     COMPRESSIONS['zstd'] = Compression(zstd_decompress, zstd_compress)
 
-# Documents made from bytes that cannot be written back.
-READ_ONLY = {'baloo': read_terms, 'idfilename': read_entry,
-             'mtime/ctime': read_times}
-
 FORMATS = {
     **{name: Format(partial(read_signed, *options),
                     partial(write_signed, *options))
@@ -434,9 +426,17 @@ FORMATS = {
     # ``core`` finds out whether there is a text or JSON inside.
     **{name: Format(item.text, item.write, item.text)
        for name, item in COMPRESSIONS.items()},
-    **{name: Format(read, reject_writing, partial(read_as_json, read))
-       for name, read in READ_ONLY.items()},
 }
-# Those that can hold a JSON document, and those whose text may be JSON.
-DOCUMENT_CODECS = ('msgpack', *COMPRESSIONS)
-JSON_TEXT_CODECS = (*DOCUMENT_CODECS, *READ_ONLY)
+DOCUMENT_CODECS = ('msgpack', *COMPRESSIONS)  # They can hold a document.
+
+
+def is_read_only(codec):
+    """Tell whether a format cannot be written."""
+    item = FORMATS.get(codec)
+    return item is not None and item.write is None
+
+
+def has_json_text(codec):
+    """Tell whether the text of a form may be JSON, besides ``json``."""
+    item = FORMATS.get(codec)
+    return codec in DOCUMENT_CODECS or item is not None and item.plugin

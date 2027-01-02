@@ -55,6 +55,7 @@ from . import (
     core,
     explaining,
     importing,
+    plugins,
     processes,
     retyping,
 )
@@ -79,6 +80,7 @@ from .help import ManualWindow, about_text
 from .query_page import QueryPage
 from .widgets import (
     GridModel,
+    codec_names,
     format_size,
     make_button,
     make_codec_combo,
@@ -96,6 +98,7 @@ SLOW_JOB_SECONDS = 1.0
 LAST_PAGE = 'last'
 PAST_THE_END = 'past'  # Also the last one, but looking for a key.
 MISSING_FILE = '● The data file no longer exists'
+MISSING_FORMAT = '● Format'  # Beginning of the text.
 
 QUERY_HELP = '''<p><b>Syntax</b></p>
 <pre>SELECT [DISTINCT] * | expression [AS name], ...
@@ -216,6 +219,8 @@ class MainWindow(QMainWindow):
         self.provisional = False  # A new table could be missing.
         self.shown = None  # What the page shown was asked with.
         self.codecs = {}
+        self.plugins = []  # Those found the last time they were loaded.
+        self.failed_plugins = set()  # Those already reported.
         self.manual = None
         self.members = {}  # Names in the JSON of each table, to suggest.
         self.members_asked = set()
@@ -234,6 +239,8 @@ class MainWindow(QMainWindow):
         self.monitor.timeout.connect(self.check_changes)
         if options.refresh_seconds:
             self.monitor.start()
+        if self.enabled_plugins():
+            self.load_plugins()
 
     # -- Construction ------------------------------------------------------
 
@@ -736,13 +743,14 @@ class MainWindow(QMainWindow):
     # -- Jobs --------------------------------------------------------------
 
     def submit(self, title, function, done=None, failed=None, quiet=False,
-               cancel=None):
+               cancel=None, always=False):
         """Queue a job. ``done`` receives the result in the window.
 
-        If it takes long, there is a button to set the event ``cancel``.
+        If it takes long, there is a button to set the event ``cancel``. With
+        ``always``, the result arrives even if another database is opened.
         """
         job = Job(title, function, done, failed, quiet, self.generation,
-                  cancel=cancel)
+                  cancel=cancel, always=always)
         self.pending.append(job)
         self.worker.jobs.put(job)
         self.update_state()
@@ -753,8 +761,10 @@ class MainWindow(QMainWindow):
         self.update_progress()
         # Ignore requests made for a database that is no longer open.
         try:
-            if job.done and job.generation == self.generation:
+            if job.done and (job.always
+                             or job.generation == self.generation):
                 job.done(result)
+            self.report_plugins()
         finally:
             # Whatever happens, the controls must not stay disabled.
             self.update_state()
@@ -764,7 +774,9 @@ class MainWindow(QMainWindow):
         self.pending.remove(job)
         self.update_progress()
         self.update_state()
-        if job.quiet or job.generation != self.generation:
+        self.report_plugins()
+        if job.quiet or not (job.always
+                             or job.generation == self.generation):
             return
         if job.failed and job.failed(error):
             return
@@ -813,6 +825,8 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(
                 f'{job.title}: cancelling…' if cancelled
                 else f'{job.title}: {elapsed:.0f} s')
+        elif job.always:
+            self.statusBar().showMessage(f'{job.title}: {elapsed:.0f} s')
         else:
             self.statusBar().showMessage(
                 f'{job.title}: {elapsed:.0f} s. If another application is '
@@ -879,6 +893,86 @@ class MainWindow(QMainWindow):
         mode = ' (read-only)' if self.readonly else ''
         self.path_label.setText(f'{self.db_path}{mode}' if self.is_open
                                 else 'No database open')
+
+    # -- Settings ----------------------------------------------------------
+
+    def enabled_plugins(self):
+        """Keys of the plugins that the user has chosen."""
+        try:
+            keys = json.loads(self.settings.value('plugins', '[]'))
+        except (TypeError, ValueError):
+            return []
+        return ([key for key in keys if isinstance(key, str)]
+                if isinstance(keys, list) else [])
+
+    def load_plugins(self):
+        """Run the chosen plugins again, in case they have changed.
+
+        The worker thread does it, so that no query sees its formats change.
+        """
+        keys = self.enabled_plugins()
+        self.submit('Load plugins', lambda: plugins.load(keys),
+                    self.plugins_loaded, always=True)
+
+    def plugins_loaded(self, found):
+        """Update the lists of formats and tell which plugins fail."""
+        self.plugins, self.failed_plugins = found, set()
+        self.members = {}
+        for combo in (self.key_codec, self.value_codec):
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItems(codec_names())
+            combo.blockSignals(False)
+        self.show_codecs()
+        self.codec_changed()
+        failed = [f'{plugin.key}: {plugin.problem}' for plugin in found
+                  if plugin.enabled and plugin.problem]
+        self.report_plugins()
+        if failed:
+            QMessageBox.warning(
+                self, 'Plugins', 'Some plugins do not work, so their formats '
+                'are not available:\n\n' + '\n'.join(failed))
+
+    def report_plugins(self):
+        """Tell, only once, which plugins have failed."""
+        for plugin in self.plugins:
+            if (plugin.enabled and plugin.problem
+                    and plugin.key not in self.failed_plugins):
+                self.failed_plugins.add(plugin.key)
+                self.write_log(f'Plugin {plugin.key}: {plugin.problem}')
+                self.change_label.setText(
+                    f'● Plugin {plugin.key} failed: see Maintenance')
+
+    def edit_settings(self):
+        """Change the application settings."""
+        enabled = self.enabled_plugins()
+        # Those that are loaded know their formats and their errors.
+        loaded = {plugin.key: plugin for plugin in self.plugins
+                  if plugin.enabled}
+        found = [plugin if plugin.problem
+                 else loaded.get(plugin.key, plugin)
+                 for plugin in plugins.find(enabled)]
+        dialog = SettingsDialog(self.history_size(),
+                                self.clears_queries(),
+                                self.opens_readonly(),
+                                self.opens_last(), found, self)
+        if dialog.exec():
+            self.settings.setValue('history_size',
+                                   dialog.history_size.value())
+            self.settings.setValue('clear_queries',
+                                   dialog.clear_queries.isChecked())
+            readonly = dialog.readonly.isChecked()
+            if readonly != self.opens_readonly():
+                self.settings.setValue('open_readonly', readonly)
+                self.open_readonly.setChecked(readonly)
+            self.settings.setValue('open_last',
+                                   dialog.open_last.isChecked())
+            self.remember_last()
+            self.save_recent(self.recent())
+            if enabled or dialog.enabled_plugins():
+                self.settings.setValue(
+                    'plugins', json.dumps(dialog.enabled_plugins()))
+                self.load_plugins()
 
     # -- Opening -----------------------------------------------------------
 
@@ -958,7 +1052,8 @@ class MainWindow(QMainWindow):
         codecs = {}
         try:
             for name, *chosen in self.saved_formats().get(self.db_path, []):
-                if len(chosen) == 2 and all(codec in core.CODECS
+                # Those of a missing plugin are kept: it could come back.
+                if len(chosen) == 2 and all(isinstance(codec, str)
                                             for codec in chosen):
                     codecs[name] = tuple(chosen)
         except (TypeError, ValueError):
@@ -973,25 +1068,52 @@ class MainWindow(QMainWindow):
         self.store_formats(self.saved_formats() | {self.db_path: [
             [table, *chosen] for table, chosen in self.codecs.items()]})
 
-    def edit_settings(self):
-        """Change the application settings."""
-        dialog = SettingsDialog(self.history_size(),
-                                self.clears_queries(),
-                                self.opens_readonly(),
-                                self.opens_last(), self)
-        if dialog.exec():
-            self.settings.setValue('history_size',
-                                   dialog.history_size.value())
-            self.settings.setValue('clear_queries',
-                                   dialog.clear_queries.isChecked())
-            readonly = dialog.readonly.isChecked()
-            if readonly != self.opens_readonly():
-                self.settings.setValue('open_readonly', readonly)
-                self.open_readonly.setChecked(readonly)
-            self.settings.setValue('open_last',
-                                   dialog.open_last.isChecked())
-            self.remember_last()
-            self.save_recent(self.recent())
+    def missing_codec(self, name):
+        """Format of a table whose plugin is not loaded, or ``None``."""
+        available = core.available_codecs()
+        return next((codec for codec in self.codecs.get(name, ())
+                     if codec not in available), None)
+
+    def table_codecs(self, name):
+        """Formats to show a table with: ``auto`` instead of a missing one."""
+        available = core.available_codecs()
+        return tuple(codec if codec in available else 'auto'
+                     for codec in self.codecs.get(name, ('auto', 'auto')))
+
+    def chosen_codecs(self):
+        """Formats to remember for the table.
+
+        A missing one stays until another one is chosen.
+        """
+        available = core.available_codecs()
+        saved = self.codecs.get(self.table, ('auto', 'auto'))
+        return tuple(
+            old if new == 'auto' and old not in available else new
+            for old, new in zip(saved, self.current_codecs()))
+
+    def check_codecs(self, *names):
+        """Return a message if a format of some tables is missing.
+
+        As ``auto``, a condition could find other records, and what is written
+        would not be what the applications expect.
+        """
+        for name in names:
+            codec = self.missing_codec(name)
+            if codec:
+                label = core.MAIN_LABEL if name is None else name
+                return (f'The format {codec} of {label} is not available: '
+                        'choose its plugin in Settings > Settings…, or '
+                        'another format in the Data tab')
+        return None
+
+    def show_missing_codec(self):
+        """Tell in the status bar whether the table lacks its format."""
+        codec = self.missing_codec(self.table)
+        if codec:
+            self.change_label.setText(
+                f'{MISSING_FORMAT} {codec} not available: see Settings')
+        elif self.change_label.text().startswith(MISSING_FORMAT):
+            self.change_label.clear()
 
     def fill_recent(self):
         """Fill the recent databases menu of the Open button."""
@@ -1154,17 +1276,19 @@ class MainWindow(QMainWindow):
         self.table = name
         self.positions, self.page_filter = [None], (b'', None)
         self.arrival = None
-        codecs = self.codecs.get(name, ('auto', 'auto'))
-        widgets = (self.filter, self.value_filter, self.key_codec,
-                   self.value_codec)
-        for widget in widgets:
-            widget.blockSignals(True)
-        self.filter.clear()
-        self.value_filter.clear()
-        self.key_codec.setCurrentText(codecs[0])
-        self.value_codec.setCurrentText(codecs[1])
-        for widget in widgets:
-            widget.blockSignals(False)
+        for edit in (self.filter, self.value_filter):
+            edit.blockSignals(True)
+            edit.clear()
+            edit.blockSignals(False)
+        self.show_codecs()
+
+    def show_codecs(self):
+        """Put the formats of the table in their lists."""
+        for combo, codec in zip((self.key_codec, self.value_codec),
+                                self.table_codecs(self.table)):
+            combo.blockSignals(True)
+            combo.setCurrentText(codec)
+            combo.blockSignals(False)
 
     def table_menu(self, position):
         """Context menu of a table."""
@@ -1252,6 +1376,10 @@ class MainWindow(QMainWindow):
 
     def import_file(self):
         """Import a CSV or JSON file into the selected table."""
+        problem = self.check_codecs(self.table)
+        if problem:
+            QMessageBox.warning(self, 'Import', problem)
+            return
         path, _ = QFileDialog.getOpenFileName(
             self, 'Import', self.settings.value('import_folder',
                                                 self.last_folder()),
@@ -1394,6 +1522,7 @@ class MainWindow(QMainWindow):
         same_page = self.page is not None and records
         if page is not self.page:
             self.change_label.clear()
+            self.show_missing_codec()
         if self.page is not None and page.file_id != self.page.file_id:
             self.write_log('The data file has been replaced; the new one is '
                            'shown')
@@ -1433,7 +1562,8 @@ class MainWindow(QMainWindow):
     def codec_changed(self):
         """Change how the data is interpreted."""
         if self.is_open:
-            self.set_codecs(self.table, self.current_codecs())
+            self.set_codecs(self.table, self.chosen_codecs())
+            self.show_missing_codec()
         prefix, contains = self.page_filter
         # The filters may look at the text shown, which changes.
         if isinstance(prefix, tuple):
@@ -2052,7 +2182,7 @@ class MainWindow(QMainWindow):
         They are read in the worker thread, the first time and whenever the
         database has changed; the suggestions are updated on arrival.
         """
-        codec = self.codecs.get(table, ('auto', 'auto'))[1]
+        codec = self.table_codecs(table)[1]
         source = table, codec
         version, members = self.members.get(source, (None, {}))
         if version != self.shown_version and source not in self.members_asked:
@@ -2108,9 +2238,15 @@ class MainWindow(QMainWindow):
         if self.readonly and query.action not in ('select', 'explain'):
             self.set_message(page, 'The database is open read-only')
             return
-        codecs = self.codecs.get(query.table, ('auto', 'auto'))
-        for join in (query.explained or query).joins:
-            join.codecs = self.codecs.get(join.table, ('auto', 'auto'))
+        joins = (query.explained or query).joins
+        problem = self.check_codecs(query.table,
+                                    *(join.table for join in joins))
+        if problem:
+            self.set_message(page, problem)
+            return
+        codecs = self.table_codecs(query.table)
+        for join in joins:
+            join.codecs = self.table_codecs(join.table)
         self.cancel.clear()
         self.set_message(page, 'Running…')
         start = time.monotonic()
@@ -2297,7 +2433,7 @@ class MainWindow(QMainWindow):
         if not dialog.exec():
             return
         source, cancel = dialog.source.text().strip(), threading.Event()
-        codecs = dict(self.codecs)
+        codecs = {name: self.table_codecs(name) for name in self.codecs}
 
         def work():
             return [(diff, comparing.format_changes(

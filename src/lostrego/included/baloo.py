@@ -1,7 +1,7 @@
-"""Values of the index of Baloo, the file search of KDE.
+"""Index of Baloo, the file search of KDE.
 
-They are only read: the tables of the index depend on one another, so a value
-changed on its own would leave it damaged. Every function raises
+Its values are only read: the tables of the index depend on one another, so a
+value changed on its own would leave it damaged. Every function raises
 ``ValueError`` if the bytes are not what it expects.
 """
 
@@ -102,3 +102,7 @@ def read_times(raw):
     return {name: (EPOCH + timedelta(seconds=seconds)).isoformat(' ')
             for name, seconds in zip(('mtime', 'ctime'),
                                      struct.unpack('<II', raw))}
+
+
+FORMATS = {'baloo': read_terms, 'idfilename': read_entry,
+           'mtime/ctime': read_times}

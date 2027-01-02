@@ -18,6 +18,7 @@ class Job:
     quiet: bool = False
     generation: int = 0
     cancel: object = None  # Event that interrupts it, if it can be.
+    always: bool = False  # Whether it does not depend on the database.
     started: float = 0.0
 
 

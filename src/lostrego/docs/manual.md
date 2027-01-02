@@ -264,11 +264,10 @@ recent ones.
 | `uuid` | UUID of 16 bytes |
 | `msgpack` | MessagePack document |
 | `zlib`, `gzip`, `zstd` | Compressed text or JSON |
-| `baloo`, `idfilename`, `mtime/ctime` | [Index of Baloo](#index-of-baloo), only for reading |
 
 The names ending in `-be` are big-endian and those in `-le`, little-endian.
 `zstd` is only there with Python 3.14, or if the `zstandard` package is
-installed.
+installed. [Plugins](#plugins) add others, which go at the end of the lists.
 
 `auto` works like this:
 
@@ -293,10 +292,83 @@ Data that does not fit the chosen format is shown as bytes.
 - **Compressed** values are compressed again when saved. Those that are not a
   text inside, or take more than 64 MiB, are shown as the bytes stored.
 
+### Plugins
+
+Many applications store data in a format of their own. A plugin teaches
+Lostrego to read it, and optionally to write it, and then it works like the
+other formats: in the *Data* tab, in the forms, in queries and their
+suggestions, and when exporting or importing.
+
+A plugin is a Python file in `~/.local/share/iserantes/lostrego/plugins`, or in
+the same folder inside `$XDG_DATA_HOME`. *Settings > Settings…* has a button to
+open that folder, and the list of plugins for you to
+[choose](#choosing-the-plugins): none is run until then. This one adds the
+format `image size`, for values with two numbers of 2 bytes:
+
+```python
+"""Sizes of images."""
+
+import json
+import struct
+
+
+def read(raw):
+    width, height = struct.unpack('<HH', raw)
+    return {'width': width, 'height': height}
+
+
+def write(text):
+    size = json.loads(text)
+    return struct.pack('<HH', size['width'], size['height'])
+
+
+FORMATS = {'image size': (read, write)}
+```
+
+Now `value.width > 1000` can be used in a query, and `UPDATE` can change
+`value.width`.
+
+- `FORMATS` is the only thing that Lostrego looks for: a dictionary with the
+  name of each format and its two functions. If there is only one, without
+  parentheses, the format is only for reading: `{'image size': read}`.
+- The function that reads receives the bytes of a key or value, and returns a
+  text, a number, `True`, `False`, `None`, or a list or dictionary of them, as
+  in JSON. It cannot return bytes, nor dates except as text.
+- The one that writes receives what the form shows, and returns bytes. It is
+  the JSON of what the other one returned or, if that was a text, the text as
+  it is. It gets the whole document: if the other function leaves something
+  out, it will be lost on saving.
+- Both have to raise `ValueError` if the data is not what they expect.
+  `struct.error` is taken as such. The value is then shown as bytes, like in any
+  other format.
+- Any other error also shows the value as bytes, without stopping the query,
+  but it is taken for a mistake in the plugin. The first one is told in the
+  status bar, in the log of the *Maintenance* tab and in *Settings*.
+- The first line of the docstring is the description shown in *Settings*. Files
+  whose name starts with `_` are ignored.
+- A name cannot be that of another format. If two plugins add the same one,
+  the second plugin is not loaded.
+- They can import the standard library and the Python packages that Lostrego
+  sees. With `install.sh`, those are the ones of the distribution.
+- In a `JOIN`, the key of the joined table needs a format that can be written,
+  because its bytes are what is looked up.
+
+If a plugin is missing, or is no longer chosen, its formats stop being
+available. The tables that had them are shown with `auto`, and the status bar
+says so, but their format is remembered, so it comes back with the plugin. In
+the meantime those tables cannot be queried or imported to: with another
+format, a `DELETE` could find other records.
+
+A plugin is a program, which can do anything that you can do. Lostrego only
+looks for them in that folder, never next to a database, and only runs those
+you choose.
+
 ### Index of Baloo
 
-Baloo, the file search of KDE, keeps its index in LMDB. Three formats show its
-values as JSON documents, so that queries can use what is inside them:
+Baloo, the file search of KDE, keeps its index in LMDB. The plugin
+`included/baloo` comes with Lostrego, but you have to choose it in
+*Settings > Settings…*. It adds three formats that show its values as JSON
+documents, so that queries can use what is inside them:
 
 | Format | Tables | Fields |
 | --- | --- | --- |
@@ -1127,6 +1199,19 @@ that was open when you quit. It is off by default. If you closed it with
 next time. `--db-path` takes precedence. The database is opened read-only or
 not according to the previous setting, not to how it was open.
 
+### Choosing the plugins
+
+*Plugins that add formats*, in the same window, has the [plugins](#plugins)
+there are. Tick those you want to use, which are run on accepting and each time
+the program starts. Those that come with Lostrego start with `included/`.
+
+The list shows the formats of each one and, if it fails, the error. After
+changing the file of a plugin, or putting a new one in the folder, open this
+window again and accept: all of them are read again.
+
+If a plugin keeps the program from working, for instance because it never ends,
+take its file out of the folder and start the program again.
+
 ### Keyboard shortcuts
 
 *Settings > Keyboard shortcuts…* sets a main and an alternative shortcut for
@@ -1157,6 +1242,7 @@ last queries, the saved ones, the query tabs, what you choose in *Settings*,
 the shortcuts you have changed, the formats of the tables, the last folders
 used, the size of the window and its panels and, if it has to be opened again,
 the last database.
+Your [plugins](#plugins) are in `~/.local/share/iserantes/lostrego/plugins`.
 Nothing is stored in your databases.
 
 Versions up to 0.2.0 used `~/.config/lostrego/Lostrego.conf`. To keep those
@@ -1174,6 +1260,7 @@ settings, move the file to the new folder.
 | *Table … no longer exists* | Another application has dropped it. The list is refreshed. |
 | *… no longer exists*, about the data file | Another program has deleted or moved it. If it comes back, press *Refresh*. |
 | *Another application has the database open*, when compacting | Close the others, or make a backup, which is compacted. |
+| *Format … not available* | The table uses a format of a [plugin](#plugins) that is missing or not chosen. Choose it in *Settings*, or another format in the *Data* tab. |
 | The file is huge but there is little data | Free pages. Look at *Reusable*, and see [Readers and the growing file](#readers-and-the-growing-file). |
 | The file does not shrink after deleting | It is normal in LMDB. Use *Compact…*. |
 

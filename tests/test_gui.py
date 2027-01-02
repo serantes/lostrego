@@ -1595,7 +1595,7 @@ def test_formats_are_remembered(window, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('stored', [
     'damaged', '[]', '{"PATH": 3}', '{"PATH": [3]}', '{"PATH": [[]]}',
-    '{"PATH": [["people", "auto"]]}', '{"PATH": [["people", "no", "hex"]]}',
+    '{"PATH": [["people", "auto"]]}', '{"PATH": [["people", 3, "hex"]]}',
     '{"PATH": [[["a"], "hex", "hex"]]}'])
 def test_damaged_formats(window, tmp_path, stored):
     """Damaged settings do not prevent opening a database."""

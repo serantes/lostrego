@@ -116,9 +116,15 @@ INT_CODECS = {
     'u32-le': (4, 'little'),
     'u64-le': (8, 'little'),
 }
+# Those of the program; the plugins have not added any to ``FORMATS`` yet.
 CODECS = ('auto', 'utf-8', 'json', 'hex', *INT_CODECS, *FORMATS)
 NATIVE_SUFFIX = 'le' if sys.byteorder == 'little' else 'be'
 CONTROL_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')
+
+
+def available_codecs():
+    """Codecs that can be used now, with those of the plugins at the end."""
+    return tuple(dict.fromkeys((*CODECS, *FORMATS)))
 
 
 def is_printable(text):
@@ -191,7 +197,9 @@ def encode(text, codec):
     if codec == 'hex':
         return bytes.fromhex(text.strip().removeprefix('0x'))
     if codec in FORMATS:
-        return FORMATS[codec].write(text)
+        return FORMATS[codec].from_text(text)
+    if codec not in INT_CODECS:
+        raise ValueError(f'The format {codec} is not available')
     size, order = INT_CODECS[codec]
     try:
         return int(text).to_bytes(size, order)
@@ -210,6 +218,8 @@ def to_text(raw, codec):
         return str(int.from_bytes(raw, order))
     if codec in FORMATS:
         return FORMATS[codec].to_text(raw)
+    if codec not in CODECS:
+        raise ValueError(f'The format {codec} is not available')
     return raw.decode('utf-8')
 
 

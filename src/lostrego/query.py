@@ -62,6 +62,7 @@ from .core import (
     NATIVE_SUFFIX,
     CancelledError,
     after_prefix,
+    available_codecs,
     clear_table,
     decode,
     encode,
@@ -87,7 +88,13 @@ from .expressions import (
     literal,
     sort_key,
 )
-from .formats import FORMATS, ORDERS, SIGNED_CODECS, TIME_CODECS
+from .formats import (
+    FORMATS,
+    ORDERS,
+    SIGNED_CODECS,
+    TIME_CODECS,
+    is_read_only,
+)
 from .joining import FIELDS, Join, Joiner, Source, lookup
 
 DEFAULT_QUERY_LIMIT = 1000
@@ -1271,6 +1278,10 @@ def open_source(env, txn, name, codecs):
     database = open_table(env, txn, name)
     flags, size = table_flags(database, txn), None
     key_codec, value_codec = codecs
+    for codec in codecs:
+        if codec not in available_codecs():
+            # As if it were another one, a condition could find any record.
+            raise QueryError(f'The format {codec} is not available')
     if flags['integerkey']:
         # All keys in an integerkey table have the same size.
         with txn.cursor(database) as cursor:
@@ -1288,11 +1299,18 @@ def make_plan(env, txn, query, codecs):
     limits = key_range(query.where, key_codec, flags)
     merge_range(limits, signed_range(query.where, key_codec, flags), flags)
     points = query.where and key_points(query.where, key_codec, flags)
+    joined = []
+    for join in query.joins:
+        joined.append(open_source(env, txn, join.table, join.codecs))
+        if is_read_only(join.codecs[0]):
+            # No key could be looked up, so nothing would ever be found.
+            raise QueryError(f'The keys of {join.name} cannot be looked up: '
+                             f'the format {join.codecs[0]} is only for '
+                             'reading')
     return Plan(database, flags, (key_codec, value_codec), limits,
                 points and sorted(points,
                                   key=lambda raw: order_key(raw, flags)),
-                [open_source(env, txn, join.table, join.codecs)
-                 for join in query.joins])
+                joined)
 
 
 def scan(env, txn, query, codecs, stats, cancel=None, backward=False):
