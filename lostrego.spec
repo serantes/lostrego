@@ -82,7 +82,7 @@ python3 -m pytest -p no:cacheprovider -o pythonpath=
 %{_datadir}/icons/hicolor/scalable/apps/lostrego.svg
 
 %changelog
-* Thu Dec 31 2026 Ignacio Serantes <kde@aynoa.es> - 0.3.0
+* Thu Dec 31 2026 Ignacio Serantes <kde@aynoa.net> - 0.3.0
 - Extend the queries with joins by key, groups, functions, UPDATE, INSERT and
   EXPLAIN, and make them faster.
 - Open several queries in tabs, save them, suggest names and show colors.
@@ -96,11 +96,11 @@ python3 -m pytest -p no:cacheprovider -o pythonpath=
   existing file, and writes lost if the data file was replaced.
 - Fix a test that failed without fonts installed, as in the build service.
 
-* Mon Dec 28 2026 Ignacio Serantes <kde@aynoa.es> - 0.2.0
+* Mon Dec 28 2026 Ignacio Serantes <kde@aynoa.net> - 0.2.0
 - Filter the Data tab by a text contained in the value.
 - Show JSON values indented, read-only, in the record form.
 - Show the fields of a row in a query result.
 - List the last queries run, to use them again or remove them.
 
-* Sun Dec 27 2026 Ignacio Serantes <kde@aynoa.es> - 0.1.0
+* Sun Dec 27 2026 Ignacio Serantes <kde@aynoa.net> - 0.1.0
 - Initial release.
