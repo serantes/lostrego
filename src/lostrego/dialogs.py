@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGroupBox,
     QHBoxLayout,
     QKeySequenceEdit,
     QLabel,
@@ -59,6 +60,7 @@ from .widgets import (
 )
 
 COUNTED = (ADDED, REMOVED, CHANGED)
+MIN_FORM_WIDTH = 500
 MAX_LINE_CHARS = 80  # Longer texts get a multi-line field.
 MAX_CHECKED_BYTES = MIB  # Of a value, to find out which formats it has.
 # Characters that the editor always turns into line breaks.
@@ -106,7 +108,6 @@ class FormDialog(QDialog):
     def __init__(self, title, parent=None):
         super().__init__(parent)
         self.setWindowTitle(title)
-        self.setMinimumWidth(520)
         self.form = QFormLayout()
         self.form.setFieldGrowthPolicy(
             QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
@@ -116,6 +117,9 @@ class FormDialog(QDialog):
         self.buttons.accepted.connect(self.validate)
         self.buttons.rejected.connect(self.reject)
         layout = QVBoxLayout(self)
+        # Not the minimum width of the window, which would be used instead of
+        # that of the contents, even if they need more with a large font.
+        layout.addStrut(MIN_FORM_WIDTH)
         layout.addLayout(self.form)
         layout.addWidget(self.buttons)
 
@@ -169,36 +173,52 @@ class SettingsDialog(FormDialog):
         self.clear_queries.setToolTip(
             'The query tabs are not remembered either. The saved queries '
             'are kept')
-        self.form.addRow('', self.clear_queries)
+        self.form.addRow(self.clear_queries)
         self.readonly = QCheckBox('Open databases read-only by default')
         self.readonly.setChecked(readonly)
         self.readonly.setToolTip(
             'It can be changed for each database in the toolbar')
-        self.form.addRow('', self.readonly)
+        self.form.addRow(self.readonly)
         self.open_last = QCheckBox('Open the last database at startup')
         self.open_last.setChecked(open_last)
         self.open_last.setToolTip(
             'None is opened if you closed it before quitting')
-        self.form.addRow('', self.open_last)
+        self.form.addRow(self.open_last)
+        self.form.addRow(self.make_plugins(found))
+        # Otherwise Qt opens it with up to two thirds of the screen, which may
+        # not be enough for the list.
+        self.resize(self.sizeHint())
+
+    def make_plugins(self, found):
+        """Group with the list of plugins, as wide as the window."""
         self.plugins = QListWidget()
         self.plugins.setWordWrap(True)
         self.plugins.setSpacing(3)
+        self.plugins.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.plugins.setVerticalScrollMode(
+            QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.plugins.setResizeMode(QListWidget.ResizeMode.Adjust)
         self.plugins.setSelectionMode(
             QAbstractItemView.SelectionMode.NoSelection)
+        metrics = self.plugins.fontMetrics()
+        self.plugins.setMinimumSize(metrics.averageCharWidth() * 64,
+                                    metrics.lineSpacing() * 8)
         for plugin in found:
             self.add_plugin(plugin)
-        self.form.addRow('Plugins that add formats', self.plugins)
-        note = QLabel('A plugin is a program, which can do anything that you '
-                      'can: choose only those you trust.')
-        note.setWordWrap(True)
-        self.form.addRow('', note)
+        note = QLabel('Plugins are programs: choose only those you trust.')
         row = QHBoxLayout()
         row.addWidget(make_button(
             'Open the folder of plugins', self.open_folder,
             'The files you put there appear the next time you open this '
             'window'))
         row.addStretch()
-        self.form.addRow('', row)
+        group = QGroupBox('Plugins that add formats')
+        layout = QVBoxLayout(group)
+        layout.addWidget(self.plugins, 1)
+        layout.addWidget(note)
+        layout.addLayout(row)
+        return group
 
     def add_plugin(self, plugin):
         """Add a plugin to the list, with a box to choose it."""

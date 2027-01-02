@@ -4,10 +4,17 @@ import json
 import struct
 
 import pytest
-from PySide6.QtCore import QSettings, Qt
+from PySide6.QtCore import QPoint, QRect, QSettings, QSize, Qt
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QFileDialog,
+    QLabel,
+    QMessageBox,
+    QPushButton,
+)
 
 from lostrego import changes, core, formats, plugins, query
 from lostrego.app import parse_args
@@ -525,6 +532,43 @@ def test_folder_button(tmp_path, monkeypatch):
     monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'file'))
     dialog.open_folder()
     assert len(opened) == len(messages) == 1 and app is not None
+
+
+@pytest.mark.parametrize('points', [9, 20])
+def test_settings_size(folder, points):
+    """Nothing is cut nor overlaps, even as small as the window can be."""
+    app = QApplication.instance() or QApplication([])
+    previous, font = app.font(), app.font()
+    font.setPointSize(points)
+    app.setFont(font)
+    try:
+        dialog = SettingsDialog(1, False, True, False, plugins.find())
+        dialog.show()
+        for size in (dialog.size(), QSize(1, 1)):
+            dialog.resize(size)
+            app.processEvents()
+            controls = [dialog.plugins, *(
+                widget for kind in (QLabel, QCheckBox, QPushButton)
+                for widget in dialog.findChildren(kind)
+                if widget.isVisible())]
+            assert len(controls) >= 8
+            areas = []
+            for widget in controls:
+                if widget is not dialog.plugins:
+                    assert widget.width() >= widget.sizeHint().width()
+                    assert widget.height() >= widget.sizeHint().height()
+                area = QRect(widget.mapTo(dialog, QPoint()), widget.size())
+                assert dialog.rect().contains(area)
+                assert not any(area.intersects(other) for other in areas)
+                areas.append(area)
+            # Several plugins can be seen, and the text is not cut.
+            line = dialog.plugins.fontMetrics().lineSpacing()
+            assert dialog.plugins.viewport().height() > 6 * line
+            assert not dialog.plugins.horizontalScrollBar().isVisible()
+        dialog.close()
+    finally:
+        app.setFont(previous)
+    assert folder
 
 
 def test_forms(folder):
