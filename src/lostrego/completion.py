@@ -228,12 +228,54 @@ def query_sources(context):
     return sources
 
 
+def query_aliases(context, sources):
+    """Values with a name given with AS: their table and field, by name."""
+    aliases, tokens = {}, context.before
+    for before, field, word, name in zip(tokens, tokens[1:], tokens[2:],
+                                         tokens[3:]):
+        if (is_keyword(word, 'as') and field.kind in ('name', 'quoted')
+                and name.kind in ('name', 'quoted')
+                and (before.text == ','
+                     or is_keyword(before, 'select', 'distinct'))):
+            # It may be a value that already has a name, or be inside it.
+            source, path = (find_alias(field.value, aliases)
+                            or split_field(field.value, sources, aliases))
+            if f'{path}.'.startswith('value.'):
+                aliases.setdefault(name.value, (source, path))
+    return aliases
+
+
+def find_alias(name, aliases):
+    """Table and field with a name given with AS, or ``None``."""
+    return aliases.get(name) or next(
+        (found for alias, found in aliases.items()
+         if alias.lower() == name.lower()), None)
+
+
+def split_field(text, sources, aliases):
+    """Name of a table, with its dot, and field that a text leads to.
+
+    As in the queries, the name of a value is the beginning of its path, except
+    if it is that of a table and a field of the table follows.
+    """
+    name, dot, rest = text.partition('.')
+    source = name + dot if (dot and name not in FIELDS
+                            and name in sources) else ''
+    if not source and name in FIELDS or source and (
+            matching(FIELDS, rest) or rest.startswith('value.')):
+        return source, text[len(source):]
+    for match in reversed([*re.finditer(r'\.', text)]):  # The longest first.
+        found = find_alias(text[:match.start()], aliases)
+        if found:
+            return found[0], found[1] + text[match.start():]
+    return source, text[len(source):]
+
+
 def split_source(context):
-    """Divide the word into the name of a table, with its dot, and the rest."""
-    name, dot, rest = context.word.partition('.')
-    if dot and name not in FIELDS and name in query_sources(context):
-        return name + dot, rest
-    return '', context.word
+    """Table, with its dot, and field that the word leads to."""
+    sources = query_sources(context)
+    return split_field(context.word, sources,
+                       query_aliases(context, sources))
 
 
 def query_table(context, default=None):
@@ -282,15 +324,18 @@ def suggest_tables(word, tables):
     return result
 
 
-def suggest_members(word, members, source=''):
-    """Names inside the JSON value, following the path in ``word``."""
-    _, *path, last = word.split('.')
+def suggest_members(field, members, word):
+    """Names inside the JSON value, following the path of a field.
+
+    They are written after what ``word`` has until its last dot.
+    """
+    _, *path, last = field.split('.')
     for name in path:
         members = members.get(name, {})
     names = sorted(matching(members, last), key=lambda name: (
         (0, int(name), '') if name.isdecimal() else (1, 0, name.lower())))
     parent = word[:len(word) - len(last)]
-    return [Suggestion(name, quote(source + parent + name),
+    return [Suggestion(name, quote(parent + name),
                        bool(members[name]))
             for name in names]
 
@@ -349,7 +394,7 @@ def suggest(context, tables, members):
     elif before and is_keyword(before[-1], 'as'):
         return []  # It is a new name.
     elif rest.startswith('value.'):
-        result = suggest_members(rest, members, source)
+        result = suggest_members(rest, members, context.word)
     elif source:
         result = [Suggestion(name, quote(source + name))
                   for name in matching(FIELDS, rest)]

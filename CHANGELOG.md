@@ -23,7 +23,7 @@
 - In read-only mode the *Edit…* button of the *Data* tab is *View…* and shows
   the record without letting you change it.
 - The query editor suggests tables, keywords and the fields inside the JSON
-  values, following the path (Ctrl+Space).
+  values, following the path, also after a name given with `AS` (Ctrl+Space).
 - The Tab key writes two spaces in the queries, not a tab.
 - The settings are stored in `~/.config/iserantes/lostrego/`. To keep the
   existing ones, move `~/.config/lostrego/Lostrego.conf` there.

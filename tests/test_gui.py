@@ -2386,6 +2386,17 @@ def test_joins_in_the_window(window):
     edit.suggest()
     settle(app, window)
     assert edit.popup.item(0).text() == 'name'
+    # Or those of the value that has the name before the dot.
+    edit.setPlainText('SELECT p.value AS "Person" FROM codes c '
+                      'JOIN people p ON p.key = c.key WHERE ')
+    edit.moveCursor(QTextCursor.MoveOperation.End)
+    QTest.keyClicks(edit, '"Person.')
+    settle(app, window)
+    assert [edit.popup.item(row).text()
+            for row in range(edit.popup.count())] == ['name']
+    QTest.keyClick(edit, Qt.Key.Key_Return)
+    assert edit.toPlainText().endswith('WHERE "Person.name"')
+    query_language.parse(edit.toPlainText() + " = 'x'")
     assert not window.messages
 
 

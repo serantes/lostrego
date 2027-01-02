@@ -543,6 +543,8 @@ While you type, a list offers the names that fit where the cursor is:
 - after `value.`, the fields of the JSON values. Choose one, type another
   period and the list shows what is inside it, and so on until the path is
   complete: `value.address.city`;
+- the same after the [name given to a value](#names-for-the-columns) with `AS`:
+  `home.city`;
 - elsewhere, `key`, `value`, `size`, the names given with `AS`, the functions
   and the keywords.
 

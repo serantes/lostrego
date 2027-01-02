@@ -363,6 +363,30 @@ def test_explain(db):
     ('SELECT key FROM people O|', ['ON', 'ORDER BY', 'OFFSET', 'OR']),
     ('SELECT key FROM people p JOIN orders AS |', []),
     ('UPDATE people SET JO|', []),
+    # After the name of a value, those inside it.
+    ('SELECT value AS v FROM people WHERE v.|',
+     ['boss', 'city', 'first name', 'name']),
+    ('SELECT key, value AS "My V" FROM people ORDER BY "my v.n|', ['name']),
+    ('SELECT value AS v, v.n| FROM people', ['name']),
+    ('SELECT DISTINCT value AS v FROM people WHERE "V.c|"', ['city']),
+    ('SELECT p.value AS "Who" FROM orders o JOIN people p ON p.key = o.key '
+     'WHERE "Who.n|', ['name']),
+    ('SELECT p.value AS a, o.value AS b FROM orders o JOIN people p '
+     'ON p.key = o.key WHERE b.|', ['total', 'user']),
+    ('SELECT "people.value" AS "People" FROM orders JOIN people '
+     'ON people.key = orders.key WHERE "People.|',
+     ['boss', 'city', 'first name', 'name']),
+    # With the name of a table, its fields go first.
+    ('SELECT people.value AS people FROM people WHERE people.|',
+     ['key', 'value', 'size']),
+    ('SELECT people.value AS people FROM people WHERE people.n|', ['name']),
+    # These are not values, or are not defined.
+    ('SELECT key AS k FROM people WHERE k.|', []),
+    ('SELECT LOWER(value) AS v FROM people WHERE v.|', []),
+    ('SELECT 1 + value AS v FROM people WHERE v.|', []),
+    ('SELECT key FROM people AS v WHERE v.n|', []),
+    ('SELECT value.name AS v FROM people WHERE v.|', []),
+    ('SELECT v.| FROM people', []),
 ])
 def test_suggestions(db, text, expected):
     """Names of the tables and of the fields of each one."""
@@ -383,6 +407,20 @@ def test_suggested_text(db):
         db, completion.query_table(context, None))
     found, = completion.suggest(context, [], members)
     assert found.text == '"p.value.first name"'
+
+
+@pytest.mark.parametrize('word, text', [
+    ('v.n', 'v.name'), ('V.f', '"V.first name"'), ('w.home.ci', 'w.home.city'),
+    ('h.ci', 'h.city'), ('"x y.ci', '"x y.city"')])
+def test_suggested_text_after_alias(word, text):
+    """What was typed is kept, and the path may start inside the value."""
+    query_text = ('SELECT value AS v, value.a AS w, w.home AS h, '
+                  f'h AS "x y" FROM t WHERE {word}')
+    context = completion.find_context(query_text, len(query_text))
+    assert completion.query_table(context) == 't'
+    found, = completion.suggest(context, [], {
+        'name': {}, 'first name': {}, 'a': {'home': {'city': {}}}})
+    assert found.text == text
 
 
 def test_colors():
